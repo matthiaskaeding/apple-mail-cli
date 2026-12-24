@@ -1,0 +1,978 @@
+#!/usr/bin/env python3
+"""maildraft — Strictly draft-only macOS Mail.app CLI powered by osascript.
+
+Designed for AI agents and human-in-the-loop workflows: creates new drafts,
+reply drafts, and forward drafts in Apple Mail without any ability to send,
+delete, move, or modify existing messages. A human always reviews and clicks
+Send manually.
+"""
+
+from __future__ import annotations
+
+import argparse
+import email.utils
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+
+VERSION = "0.1.0"
+DEFAULT_TIMEOUT = 30.0
+
+
+# ---------------------------------------------------------------------------
+# Shared AppleScript building blocks (strictly draft-only; NEVER sends mail)
+# ---------------------------------------------------------------------------
+
+APPLESCRIPT_PREAMBLE = r'''
+use scripting additions
+
+on ensureMailReady(allowLaunch)
+    if allowLaunch is "0" then
+        if application "Mail" is not running then
+            error "MAIL_NOT_RUNNING" number 9001
+        end if
+    end if
+end ensureMailReady
+
+on safeText(v)
+    if v is missing value then return ""
+    try
+        return v as text
+    on error
+        return ""
+    end try
+end safeText
+
+on splitText(strVal, delim)
+    set prevDelims to AppleScript's text item delimiters
+    set AppleScript's text item delimiters to delim
+    set parts to text items of strVal
+    set AppleScript's text item delimiters to prevDelims
+    return parts
+end splitText
+
+on joinList(itemsList, delim)
+    set prevDelims to AppleScript's text item delimiters
+    set AppleScript's text item delimiters to delim
+    set outText to itemsList as text
+    set AppleScript's text item delimiters to prevDelims
+    return outText
+end joinList
+
+on resolveAccount(acctQuery)
+    tell application "Mail"
+        set accts to every account
+        repeat with a in accts
+            if (name of a as text) is acctQuery then return a
+        end repeat
+        repeat with a in accts
+            try
+                set addrs to email addresses of a
+                repeat with addr in addrs
+                    if (addr as text) is acctQuery then return a
+                end repeat
+            end try
+        end repeat
+        error "ACCOUNT_NOT_FOUND:" & acctQuery number 9002
+    end tell
+end resolveAccount
+
+on walkMailboxPath(rootMailboxes, pathParts)
+    tell application "Mail"
+        set candidates to rootMailboxes
+        set currentMb to missing value
+        repeat with partName in pathParts
+            set seg to partName as text
+            if seg is not "" then
+                set matchedMb to missing value
+                repeat with mb in candidates
+                    try
+                        if (name of mb as text) is seg then
+                            set matchedMb to mb
+                            exit repeat
+                        end if
+                    end try
+                end repeat
+                if matchedMb is missing value then return missing value
+                set currentMb to matchedMb
+                try
+                    set candidates to mailboxes of currentMb
+                on error
+                    set candidates to {}
+                end try
+            end if
+        end repeat
+        return currentMb
+    end tell
+end walkMailboxPath
+
+on findMailboxInTree(rootMailboxes, targetPath)
+    tell application "Mail"
+        set parts to my splitText(targetPath, "/")
+        set directMatch to my walkMailboxPath(rootMailboxes, parts)
+        if directMatch is not missing value then return directMatch
+        if (count of parts) is 1 then
+            repeat with mb in rootMailboxes
+                try
+                    set subMatch to my findMailboxInTree(mailboxes of mb, targetPath)
+                    if subMatch is not missing value then return subMatch
+                end try
+            end repeat
+        end if
+        return missing value
+    end tell
+end findMailboxInTree
+
+on resolveMailbox(acctQuery, mbPath)
+    tell application "Mail"
+        set cleanPath to mbPath
+        if cleanPath is "" then set cleanPath to "inbox"
+
+        if acctQuery is "" then
+            if cleanPath is "inbox" then return inbox
+            if cleanPath is "sent" or cleanPath is "sent mailbox" then return sent mailbox
+            if cleanPath is "drafts" or cleanPath is "drafts mailbox" then return drafts mailbox
+            if cleanPath is "junk" or cleanPath is "spam" or cleanPath is "junk mailbox" then return junk mailbox
+            if cleanPath is "trash" or cleanPath is "deleted" or cleanPath is "trash mailbox" then return trash mailbox
+
+            set localMatch to my findMailboxInTree(every mailbox, cleanPath)
+            if localMatch is not missing value then return localMatch
+
+            repeat with a in every account
+                set acctMatch to my findMailboxInTree(mailboxes of a, cleanPath)
+                if acctMatch is not missing value then return acctMatch
+            end repeat
+            error "MAILBOX_NOT_FOUND:" & cleanPath number 9003
+        else
+            if acctQuery is "On My Mac" then
+                set localMatch to my findMailboxInTree(every mailbox, cleanPath)
+                if localMatch is not missing value then return localMatch
+                error "MAILBOX_NOT_FOUND:On My Mac/" & cleanPath number 9003
+            end if
+            set acct to my resolveAccount(acctQuery)
+            set foundMb to my findMailboxInTree(mailboxes of acct, cleanPath)
+            if foundMb is not missing value then return foundMb
+            if cleanPath is "sent" then
+                repeat with aliasName in {"Sent Messages", "Sent Mail", "[Gmail]/Sent Mail", "Sent Items"}
+                    set foundMb to my findMailboxInTree(mailboxes of acct, aliasName as text)
+                    if foundMb is not missing value then return foundMb
+                end repeat
+            else if cleanPath is "drafts" then
+                repeat with aliasName in {"Drafts", "[Gmail]/Drafts"}
+                    set foundMb to my findMailboxInTree(mailboxes of acct, aliasName as text)
+                    if foundMb is not missing value then return foundMb
+                end repeat
+            else if cleanPath is "junk" or cleanPath is "spam" then
+                repeat with aliasName in {"Junk", "Spam", "[Gmail]/Spam"}
+                    set foundMb to my findMailboxInTree(mailboxes of acct, aliasName as text)
+                    if foundMb is not missing value then return foundMb
+                end repeat
+            else if cleanPath is "trash" or cleanPath is "deleted" then
+                repeat with aliasName in {"Trash", "Deleted Messages", "Deleted Items", "[Gmail]/Trash"}
+                    set foundMb to my findMailboxInTree(mailboxes of acct, aliasName as text)
+                    if foundMb is not missing value then return foundMb
+                end repeat
+            end if
+            error "MAILBOX_NOT_FOUND:" & acctQuery & "/" & cleanPath number 9003
+        end if
+    end tell
+end resolveMailbox
+
+on findInMailbox(mb, isNumericId, targetNum, targetStr, bracketedStr)
+    tell application "Mail"
+        try
+            if isNumericId is "1" then
+                set hits to (messages of mb whose id is targetNum)
+            else
+                set hits to (messages of mb whose message id is targetStr or message id is bracketedStr)
+            end if
+            if (count of hits) > 0 then return item 1 of hits
+        end try
+        return missing value
+    end tell
+end findInMailbox
+
+on findInTree(mbList, isNumericId, targetNum, targetStr, bracketedStr)
+    tell application "Mail"
+        repeat with mb in mbList
+            set hit to my findInMailbox(mb, isNumericId, targetNum, targetStr, bracketedStr)
+            if hit is not missing value then return hit
+            try
+                set kids to mailboxes of mb
+                if (count of kids) > 0 then
+                    set childHit to my findInTree(kids, isNumericId, targetNum, targetStr, bracketedStr)
+                    if childHit is not missing value then return childHit
+                end if
+            end try
+        end repeat
+        return missing value
+    end tell
+end findInTree
+
+on locateMessage(targetRaw, isNumericId, acctQuery, mbPath)
+    set targetNum to 0
+    if isNumericId is "1" then
+        set targetNum to targetRaw as integer
+    end if
+    set bracketedStr to "<" & targetRaw & ">"
+
+    tell application "Mail"
+        set foundMsg to missing value
+        if acctQuery is not "" or mbPath is not "" then
+            set targetMb to my resolveMailbox(acctQuery, mbPath)
+            set foundMsg to my findInMailbox(targetMb, isNumericId, targetNum, targetRaw, bracketedStr)
+        else
+            repeat with specialMb in {inbox, sent mailbox, drafts mailbox, junk mailbox, trash mailbox}
+                set foundMsg to my findInMailbox(specialMb, isNumericId, targetNum, targetRaw, bracketedStr)
+                if foundMsg is not missing value then exit repeat
+            end repeat
+            if foundMsg is missing value then
+                repeat with a in every account
+                    try
+                        set foundMsg to my findInTree(mailboxes of a, isNumericId, targetNum, targetRaw, bracketedStr)
+                        if foundMsg is not missing value then exit repeat
+                    end try
+                end repeat
+            end if
+            if foundMsg is missing value then
+                try
+                    set foundMsg to my findInTree(every mailbox, isNumericId, targetNum, targetRaw, bracketedStr)
+                end try
+            end if
+        end if
+
+        if foundMsg is missing value then
+            error "MESSAGE_NOT_FOUND:" & targetRaw number 9004
+        end if
+        return foundMsg
+    end tell
+end locateMessage
+
+on addRecipients(outMsg, kind, encodedStr, itemSep, subSep)
+    if encodedStr is "" then return
+    set entries to my splitText(encodedStr, itemSep)
+    tell application "Mail"
+        repeat with entry in entries
+            set entryStr to entry as text
+            if entryStr is not "" then
+                set parts to my splitText(entryStr, subSep)
+                set rName to item 1 of parts
+                set rAddr to item 2 of parts
+                if kind is "to" then
+                    if rName is not "" then
+                        make new to recipient at end of to recipients of outMsg with properties {name:rName, address:rAddr}
+                    else
+                        make new to recipient at end of to recipients of outMsg with properties {address:rAddr}
+                    end if
+                else if kind is "cc" then
+                    if rName is not "" then
+                        make new cc recipient at end of cc recipients of outMsg with properties {name:rName, address:rAddr}
+                    else
+                        make new cc recipient at end of cc recipients of outMsg with properties {address:rAddr}
+                    end if
+                else if kind is "bcc" then
+                    if rName is not "" then
+                        make new bcc recipient at end of bcc recipients of outMsg with properties {name:rName, address:rAddr}
+                    else
+                        make new bcc recipient at end of bcc recipients of outMsg with properties {address:rAddr}
+                    end if
+                end if
+            end if
+        end repeat
+    end tell
+end addRecipients
+
+on addAttachments(outMsg, encodedPaths, itemSep)
+    if encodedPaths is "" then return
+    set pathsList to my splitText(encodedPaths, itemSep)
+    repeat with p in pathsList
+        set posixPath to p as text
+        if posixPath is not "" then
+            set fileSpec to POSIX file posixPath
+            tell application "Mail"
+                tell content of outMsg
+                    make new attachment with properties {file name:fileSpec} at after the last paragraph
+                end tell
+            end tell
+        end if
+    end repeat
+end addAttachments
+
+on applySignature(outMsg, sigName)
+    if sigName is "" then return
+    tell application "Mail"
+        set matchedSig to missing value
+        repeat with s in every signature
+            if (name of s as text) is sigName then
+                set matchedSig to s
+                exit repeat
+            end if
+        end repeat
+        if matchedSig is missing value then
+            error "SIGNATURE_NOT_FOUND:" & sigName number 9005
+        end if
+        set message signature of outMsg to matchedSig
+    end tell
+end applySignature
+
+on finalizeDraft(outMsg, openWin, fieldSep)
+    tell application "Mail"
+        set draftId to my safeText(id of outMsg)
+        set draftSubj to my safeText(subject of outMsg)
+        set draftSender to my safeText(sender of outMsg)
+        save outMsg
+        if openWin then
+            set visible of outMsg to true
+        else
+            close outMsg
+        end if
+        return my joinList({draftId, draftSubj, draftSender}, fieldSep)
+    end tell
+end finalizeDraft
+'''
+
+SCRIPT_NEW = APPLESCRIPT_PREAMBLE + r'''
+on run argv
+    set allowLaunch to item 1 of argv
+    set fieldSep to item 2 of argv
+    set itemSep to item 3 of argv
+    set subSep to item 4 of argv
+    set openFlag to item 5 of argv
+    set fromAddr to item 6 of argv
+    set toEncoded to item 7 of argv
+    set ccEncoded to item 8 of argv
+    set bccEncoded to item 9 of argv
+    set subjText to item 10 of argv
+    set bodyText to item 11 of argv
+    set attEncoded to item 12 of argv
+    set sigName to item 13 of argv
+    my ensureMailReady(allowLaunch)
+
+    set openWin to (openFlag is "1")
+
+    tell application "Mail"
+        set outMsg to make new outgoing message with properties {subject:subjText, content:bodyText, visible:openWin}
+        if fromAddr is not "" then
+            set sender of outMsg to fromAddr
+        end if
+    end tell
+
+    my addRecipients(outMsg, "to", toEncoded, itemSep, subSep)
+    my addRecipients(outMsg, "cc", ccEncoded, itemSep, subSep)
+    my addRecipients(outMsg, "bcc", bccEncoded, itemSep, subSep)
+    my applySignature(outMsg, sigName)
+    my addAttachments(outMsg, attEncoded, itemSep)
+
+    return my finalizeDraft(outMsg, openWin, fieldSep)
+end run
+'''
+
+SCRIPT_REPLY = APPLESCRIPT_PREAMBLE + r'''
+on run argv
+    set allowLaunch to item 1 of argv
+    set fieldSep to item 2 of argv
+    set itemSep to item 3 of argv
+    set subSep to item 4 of argv
+    set openFlag to item 5 of argv
+    set targetRaw to item 6 of argv
+    set isNumericId to item 7 of argv
+    set acctQuery to item 8 of argv
+    set mbPath to item 9 of argv
+    set replyAllFlag to item 10 of argv
+    set fromAddr to item 11 of argv
+    set bodyText to item 12 of argv
+    set attEncoded to item 13 of argv
+    set sigName to item 14 of argv
+    my ensureMailReady(allowLaunch)
+
+    set openWin to (openFlag is "1")
+    set isReplyAll to (replyAllFlag is "1")
+    set targetMsg to my locateMessage(targetRaw, isNumericId, acctQuery, mbPath)
+
+    tell application "Mail"
+        set outMsg to reply targetMsg opening window openWin reply to all isReplyAll
+        if fromAddr is not "" then
+            set sender of outMsg to fromAddr
+        end if
+        if bodyText is not "" then
+            set existingBody to ""
+            try
+                set existingBody to content of outMsg as text
+            end try
+            if existingBody is not "" then
+                set content of outMsg to bodyText & linefeed & linefeed & existingBody
+            else
+                set content of outMsg to bodyText
+            end if
+        end if
+    end tell
+
+    my applySignature(outMsg, sigName)
+    my addAttachments(outMsg, attEncoded, itemSep)
+
+    return my finalizeDraft(outMsg, openWin, fieldSep)
+end run
+'''
+
+SCRIPT_FORWARD = APPLESCRIPT_PREAMBLE + r'''
+on run argv
+    set allowLaunch to item 1 of argv
+    set fieldSep to item 2 of argv
+    set itemSep to item 3 of argv
+    set subSep to item 4 of argv
+    set openFlag to item 5 of argv
+    set targetRaw to item 6 of argv
+    set isNumericId to item 7 of argv
+    set acctQuery to item 8 of argv
+    set mbPath to item 9 of argv
+    set fromAddr to item 10 of argv
+    set toEncoded to item 11 of argv
+    set ccEncoded to item 12 of argv
+    set bccEncoded to item 13 of argv
+    set bodyText to item 14 of argv
+    set attEncoded to item 15 of argv
+    set sigName to item 16 of argv
+    my ensureMailReady(allowLaunch)
+
+    set openWin to (openFlag is "1")
+    set targetMsg to my locateMessage(targetRaw, isNumericId, acctQuery, mbPath)
+
+    tell application "Mail"
+        set outMsg to forward targetMsg opening window openWin
+        if fromAddr is not "" then
+            set sender of outMsg to fromAddr
+        end if
+        if bodyText is not "" then
+            set existingBody to ""
+            try
+                set existingBody to content of outMsg as text
+            end try
+            if existingBody is not "" then
+                set content of outMsg to bodyText & linefeed & linefeed & existingBody
+            else
+                set content of outMsg to bodyText
+            end if
+        end if
+    end tell
+
+    my addRecipients(outMsg, "to", toEncoded, itemSep, subSep)
+    my addRecipients(outMsg, "cc", ccEncoded, itemSep, subSep)
+    my addRecipients(outMsg, "bcc", bccEncoded, itemSep, subSep)
+    my applySignature(outMsg, sigName)
+    my addAttachments(outMsg, attEncoded, itemSep)
+
+    return my finalizeDraft(outMsg, openWin, fieldSep)
+end run
+'''
+
+ALL_SCRIPTS = {
+    "new": SCRIPT_NEW,
+    "reply": SCRIPT_REPLY,
+    "forward": SCRIPT_FORWARD,
+}
+
+
+# ---------------------------------------------------------------------------
+# Errors, delimiters, and osascript runner
+# ---------------------------------------------------------------------------
+
+class MailDraftError(RuntimeError):
+    """Structured error raised for user-facing failures."""
+
+
+@dataclass(frozen=True)
+class Delimiters:
+    field: str
+    item: str
+    sub: str
+
+    @classmethod
+    def generate(cls) -> "Delimiters":
+        tok = secrets.token_hex(6)
+        return cls(
+            field=f"\x1f__MDF_{tok}__\x1f",
+            item=f"\x1d__MDI_{tok}__\x1d",
+            sub=f"\x1c__MDS_{tok}__\x1c",
+        )
+
+
+def translate_osascript_error(stderr: str) -> str:
+    text = stderr.strip()
+    if "MAIL_NOT_RUNNING" in text:
+        return (
+            "Mail.app is not running. Open Mail.app first, or re-run with "
+            "--launch to allow starting it."
+        )
+    if "-1743" in text or "Not authorized to send Apple events" in text:
+        return (
+            "macOS denied Automation access to Mail.app (-1743). Grant "
+            "permission in System Settings > Privacy & Security > Automation "
+            "for your terminal/agent host to control Mail."
+        )
+    m = re.search(r"ACCOUNT_NOT_FOUND:([^\n(]+)", text)
+    if m:
+        return f"Account not found: {m.group(1).strip()}. Run `mailread accounts` to list available accounts."
+    m = re.search(r"MAILBOX_NOT_FOUND:([^\n(]+)", text)
+    if m:
+        return f"Mailbox not found: {m.group(1).strip()}. Run `mailread mailboxes` to list available mailboxes."
+    m = re.search(r"MESSAGE_NOT_FOUND:([^\n(]+)", text)
+    if m:
+        return f"Message not found: {m.group(1).strip()}."
+    m = re.search(r"SIGNATURE_NOT_FOUND:([^\n(]+)", text)
+    if m:
+        return f"Signature not found: {m.group(1).strip()}."
+    if "Can't get application \"Mail\"" in text or "-10814" in text:
+        return "macOS Mail.app could not be found."
+    return f"osascript failed: {text or 'unknown error'}"
+
+
+def run_osascript(script: str, args: list[str], timeout: float) -> str:
+    cmd = ["/usr/bin/osascript", "-", *args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=script,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise MailDraftError("/usr/bin/osascript not found (this CLI requires macOS).") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise MailDraftError(
+            f"Timed out waiting for Mail.app after {timeout:g}s. Try a larger --timeout."
+        ) from exc
+
+    if proc.returncode != 0:
+        raise MailDraftError(translate_osascript_error(proc.stderr))
+    return proc.stdout.rstrip("\r\n")
+
+
+# ---------------------------------------------------------------------------
+# Input parsing & validation
+# ---------------------------------------------------------------------------
+
+def parse_recipients(raw_values: list[str] | None, field_name: str) -> list[dict[str, str]]:
+    if not raw_values:
+        return []
+    parsed = email.utils.getaddresses(raw_values)
+    results: list[dict[str, str]] = []
+    for name, addr in parsed:
+        clean_name = name.strip()
+        clean_addr = addr.strip()
+        if not clean_addr:
+            continue
+        if "@" not in clean_addr or any(ch.isspace() for ch in clean_addr):
+            raise MailDraftError(f"Invalid email address in --{field_name}: {clean_addr!r}")
+        results.append({"name": clean_name, "address": clean_addr})
+    return results
+
+
+def encode_recipients(rcpts: list[dict[str, str]], d: Delimiters) -> str:
+    return d.item.join(f"{r['name']}{d.sub}{r['address']}" for r in rcpts)
+
+
+def resolve_attachments(paths: list[str] | None) -> list[str]:
+    if not paths:
+        return []
+    resolved: list[str] = []
+    for raw_path in paths:
+        p = Path(raw_path).expanduser().resolve()
+        if not p.exists():
+            raise MailDraftError(f"Attachment not found: {raw_path}")
+        if not p.is_file():
+            raise MailDraftError(f"Attachment is not a regular file: {raw_path}")
+        resolved.append(str(p))
+    return resolved
+
+
+def resolve_body(args: argparse.Namespace, required: bool) -> str:
+    sources = sum([
+        args.body is not None,
+        args.body_file is not None,
+        bool(args.stdin),
+    ])
+    if sources > 1:
+        raise MailDraftError("Specify only one of --body, --body-file, or --stdin.")
+    if sources == 0:
+        if required:
+            raise MailDraftError("Provide a message body via --body, --body-file, or --stdin.")
+        return ""
+    if args.body is not None:
+        return args.body
+    if args.body_file is not None:
+        p = Path(args.body_file).expanduser()
+        try:
+            return p.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise MailDraftError(f"Could not read --body-file {args.body_file!r}: {exc}") from exc
+    return sys.stdin.read()
+
+
+def parse_target_id(raw_id: str) -> tuple[str, bool]:
+    target = raw_id.strip()
+    if target.isdigit():
+        return target, True
+    target = target.strip("<>")
+    if not target:
+        raise MailDraftError("Message ID cannot be empty.")
+    return target, False
+
+
+def parse_draft_response(raw: str, d: Delimiters) -> dict[str, Any]:
+    parts = raw.split(d.field)
+    if len(parts) < 3:
+        raise MailDraftError("Unexpected response format while creating draft.")
+    try:
+        draft_id = int(parts[0].strip())
+    except ValueError:
+        draft_id = 0
+    return {
+        "draft_id": draft_id,
+        "subject": parts[1],
+        "sender": parts[2],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Formatting
+# ---------------------------------------------------------------------------
+
+def _fmt_recipients(rcpts: list[dict[str, str]]) -> str:
+    formatted = []
+    for r in rcpts:
+        if r["name"]:
+            formatted.append(f"{r['name']} <{r['address']}>")
+        else:
+            formatted.append(r["address"])
+    return ", ".join(formatted)
+
+
+def format_result_text(result: dict[str, Any]) -> str:
+    status = "DRY RUN (not saved)" if result["dry_run"] else (
+        "Draft saved and opened in Mail.app" if result["opened"] else "Draft saved in Mail.app (Drafts)"
+    )
+    lines = [status]
+    if result.get("draft_id"):
+        lines.append(f"Draft-ID: {result['draft_id']}")
+    lines.append(f"Action:   {result['action']}")
+    if result.get("target_id"):
+        lines.append(f"Target:   {result['target_id']}")
+    if result.get("from"):
+        lines.append(f"From:     {result['from']}")
+    if result.get("to"):
+        lines.append(f"To:       {_fmt_recipients(result['to'])}")
+    if result.get("cc"):
+        lines.append(f"Cc:       {_fmt_recipients(result['cc'])}")
+    if result.get("bcc"):
+        lines.append(f"Bcc:      {_fmt_recipients(result['bcc'])}")
+    if result.get("subject"):
+        lines.append(f"Subject:  {result['subject']}")
+    if result.get("attachments"):
+        lines.append(f"Attach:   {', '.join(result['attachments'])}")
+    if result["dry_run"] and result.get("body_preview"):
+        lines.extend(["", "---", result["body_preview"]])
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Command handlers
+# ---------------------------------------------------------------------------
+
+def cmd_new(args: argparse.Namespace) -> Any:
+    to_rcpts = parse_recipients(args.to, "to")
+    if not to_rcpts:
+        raise MailDraftError("At least one valid --to recipient is required.")
+    cc_rcpts = parse_recipients(args.cc, "cc")
+    bcc_rcpts = parse_recipients(args.bcc, "bcc")
+    attachments = resolve_attachments(args.attach)
+    body = resolve_body(args, required=True)
+
+    result: dict[str, Any] = {
+        "action": "new",
+        "draft_id": None,
+        "from": args.sender or "",
+        "to": to_rcpts,
+        "cc": cc_rcpts,
+        "bcc": bcc_rcpts,
+        "subject": args.subject,
+        "attachments": attachments,
+        "opened": bool(args.open),
+        "sent": False,
+        "dry_run": bool(args.dry_run),
+    }
+
+    if args.dry_run:
+        result["body_preview"] = body
+        return result if args.json else format_result_text(result)
+
+    d = Delimiters.generate()
+    raw = run_osascript(
+        SCRIPT_NEW,
+        [
+            "1" if args.launch else "0",
+            d.field,
+            d.item,
+            d.sub,
+            "1" if args.open else "0",
+            args.sender or "",
+            encode_recipients(to_rcpts, d),
+            encode_recipients(cc_rcpts, d),
+            encode_recipients(bcc_rcpts, d),
+            args.subject,
+            body,
+            d.item.join(attachments),
+            args.signature or "",
+        ],
+        args.timeout,
+    )
+    meta = parse_draft_response(raw, d)
+    result["draft_id"] = meta["draft_id"]
+    if meta["subject"]:
+        result["subject"] = meta["subject"]
+    if meta["sender"]:
+        result["from"] = meta["sender"]
+    return result if args.json else format_result_text(result)
+
+
+def cmd_reply(args: argparse.Namespace) -> Any:
+    target, is_numeric = parse_target_id(args.id)
+    attachments = resolve_attachments(args.attach)
+    body = resolve_body(args, required=True)
+
+    result: dict[str, Any] = {
+        "action": "reply-all" if args.reply_all else "reply",
+        "draft_id": None,
+        "target_id": target,
+        "from": args.sender or "",
+        "subject": "",
+        "attachments": attachments,
+        "opened": bool(args.open),
+        "sent": False,
+        "dry_run": bool(args.dry_run),
+    }
+
+    if args.dry_run:
+        result["body_preview"] = body
+        return result if args.json else format_result_text(result)
+
+    d = Delimiters.generate()
+    raw = run_osascript(
+        SCRIPT_REPLY,
+        [
+            "1" if args.launch else "0",
+            d.field,
+            d.item,
+            d.sub,
+            "1" if args.open else "0",
+            target,
+            "1" if is_numeric else "0",
+            args.account or "",
+            args.mailbox or "",
+            "1" if args.reply_all else "0",
+            args.sender or "",
+            body,
+            d.item.join(attachments),
+            args.signature or "",
+        ],
+        args.timeout,
+    )
+    meta = parse_draft_response(raw, d)
+    result["draft_id"] = meta["draft_id"]
+    result["subject"] = meta["subject"]
+    if meta["sender"]:
+        result["from"] = meta["sender"]
+    return result if args.json else format_result_text(result)
+
+
+def cmd_forward(args: argparse.Namespace) -> Any:
+    target, is_numeric = parse_target_id(args.id)
+    to_rcpts = parse_recipients(args.to, "to")
+    if not to_rcpts:
+        raise MailDraftError("At least one valid --to recipient is required.")
+    cc_rcpts = parse_recipients(args.cc, "cc")
+    bcc_rcpts = parse_recipients(args.bcc, "bcc")
+    attachments = resolve_attachments(args.attach)
+    body = resolve_body(args, required=False)
+
+    result: dict[str, Any] = {
+        "action": "forward",
+        "draft_id": None,
+        "target_id": target,
+        "from": args.sender or "",
+        "to": to_rcpts,
+        "cc": cc_rcpts,
+        "bcc": bcc_rcpts,
+        "subject": "",
+        "attachments": attachments,
+        "opened": bool(args.open),
+        "sent": False,
+        "dry_run": bool(args.dry_run),
+    }
+
+    if args.dry_run:
+        result["body_preview"] = body
+        return result if args.json else format_result_text(result)
+
+    d = Delimiters.generate()
+    raw = run_osascript(
+        SCRIPT_FORWARD,
+        [
+            "1" if args.launch else "0",
+            d.field,
+            d.item,
+            d.sub,
+            "1" if args.open else "0",
+            target,
+            "1" if is_numeric else "0",
+            args.account or "",
+            args.mailbox or "",
+            args.sender or "",
+            encode_recipients(to_rcpts, d),
+            encode_recipients(cc_rcpts, d),
+            encode_recipients(bcc_rcpts, d),
+            body,
+            d.item.join(attachments),
+            args.signature or "",
+        ],
+        args.timeout,
+    )
+    meta = parse_draft_response(raw, d)
+    result["draft_id"] = meta["draft_id"]
+    result["subject"] = meta["subject"]
+    if meta["sender"]:
+        result["from"] = meta["sender"]
+    return result if args.json else format_result_text(result)
+
+
+# ---------------------------------------------------------------------------
+# Argument parser & entrypoint
+# ---------------------------------------------------------------------------
+
+def _make_common_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit structured JSON output.",
+    )
+    common.add_argument(
+        "--timeout",
+        type=float,
+        default=argparse.SUPPRESS,
+        metavar="SECS",
+        help=f"osascript timeout in seconds (default: {int(DEFAULT_TIMEOUT)}).",
+    )
+    common.add_argument(
+        "--launch",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Allow launching Mail.app if it is not currently running.",
+    )
+    return common
+
+
+def _add_shared_compose_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--body", help="Plain-text body content.")
+    p.add_argument("--body-file", metavar="PATH", help="Read body text from a UTF-8 file.")
+    p.add_argument("--stdin", action="store_true", help="Read body text from stdin.")
+    p.add_argument("--from", dest="sender", help="Optional sender email address/account.")
+    p.add_argument("--signature", help="Optional Mail.app signature name.")
+    p.add_argument("--attach", action="append", metavar="FILE", help="Attach a file (repeatable).")
+    p.add_argument("--open", action="store_true", help="Leave the draft open in a Mail.app compose window.")
+    p.add_argument("--dry-run", action="store_true", help="Validate and preview without creating a draft in Mail.app.")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = _make_common_parser()
+    parser = argparse.ArgumentParser(
+        prog="maildraft",
+        description="Strictly draft-only CLI for macOS Mail.app via osascript (never sends email).",
+        epilog=(
+            "Examples:\n"
+            "  maildraft new --to alice@example.com --subject \"Hello\" --body \"Hi Alice\"\n"
+            "  maildraft new --to \"Alice <alice@example.com>\" --subject \"Report\" --body-file note.txt --attach report.pdf --open\n"
+            "  maildraft reply 12843 --body \"Thanks, looks good!\" --open\n"
+            "  maildraft forward 12843 --to bob@example.com --body \"FYI\""
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output.")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        metavar="SECS",
+        help=f"osascript timeout in seconds (default: {int(DEFAULT_TIMEOUT)}).",
+    )
+    parser.add_argument(
+        "--launch",
+        action="store_true",
+        default=False,
+        help="Allow launching Mail.app if it is not currently running.",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_new = sub.add_parser("new", parents=[common], help="Create a new draft email.")
+    p_new.add_argument("--to", action="append", required=True, help="Recipient (repeatable or comma-separated).")
+    p_new.add_argument("--cc", action="append", help="Cc recipient (repeatable or comma-separated).")
+    p_new.add_argument("--bcc", action="append", help="Bcc recipient (repeatable or comma-separated).")
+    p_new.add_argument("--subject", required=True, help="Email subject.")
+    _add_shared_compose_args(p_new)
+    p_new.set_defaults(handler=cmd_new)
+
+    p_reply = sub.add_parser("reply", parents=[common], help="Create a reply draft to an existing message.")
+    p_reply.add_argument("id", help="Numeric Mail message ID (from mailread) or RFC Message-ID.")
+    p_reply.add_argument("-a", "--account", help="Optional account hint for faster lookup.")
+    p_reply.add_argument("-m", "--mailbox", help="Optional mailbox hint for faster lookup.")
+    p_reply.add_argument("--all", dest="reply_all", action="store_true", help="Reply to all recipients.")
+    _add_shared_compose_args(p_reply)
+    p_reply.set_defaults(handler=cmd_reply)
+
+    p_fwd = sub.add_parser("forward", parents=[common], help="Create a forward draft for an existing message.")
+    p_fwd.add_argument("id", help="Numeric Mail message ID (from mailread) or RFC Message-ID.")
+    p_fwd.add_argument("--to", action="append", required=True, help="Forward recipient (repeatable or comma-separated).")
+    p_fwd.add_argument("--cc", action="append", help="Cc recipient (repeatable or comma-separated).")
+    p_fwd.add_argument("--bcc", action="append", help="Bcc recipient (repeatable or comma-separated).")
+    p_fwd.add_argument("-a", "--account", help="Optional account hint for faster lookup.")
+    p_fwd.add_argument("-m", "--mailbox", help="Optional mailbox hint for faster lookup.")
+    _add_shared_compose_args(p_fwd)
+    p_fwd.set_defaults(handler=cmd_forward)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        output = args.handler(args)
+    except MailDraftError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+    if args.json:
+        print(json.dumps(output, ensure_ascii=False, indent=2))
+    else:
+        print(output)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

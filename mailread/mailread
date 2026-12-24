@@ -1,0 +1,2427 @@
+#!/usr/bin/env python3
+"""mailread — Read-only macOS Mail.app CLI powered by osascript.
+
+Designed for AI agents and shell workflows: strictly read-only (no send, reply,
+delete, move, or flag/read-state mutation commands exist), locale-independent
+ISO-8601 dates with timezone offsets, 64-bit safe integer serialization, safe
+argv parameter passing, chunked bulk-property scanning, and both compact text
+and JSON output modes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import re
+import secrets
+import subprocess
+import sys
+from dataclasses import dataclass
+from typing import Any, NoReturn
+
+
+VERSION = "0.2.0"
+DEFAULT_LIMIT = 20
+DEFAULT_TIMEOUT = 30.0
+DEFAULT_MAX_CHARS = 20000
+DEFAULT_SCAN_LIMIT = 200
+DEFAULT_HEADER_SCAN_LIMIT = 1000
+DEFAULT_FILTER_SCAN_LIMIT = 2000
+MAX_SAFE_APPLESCRIPT_INT = 9007199254740991  # 2^53 - 1 (exact in IEEE-754 real)
+
+
+# ---------------------------------------------------------------------------
+# Shared AppleScript building blocks (strictly read-only Mail.app operations)
+# ---------------------------------------------------------------------------
+
+APPLESCRIPT_PREAMBLE = r'''
+use framework "Foundation"
+use scripting additions
+
+property _isoFmt : missing value
+
+on ensureMailReady(allowLaunch)
+    if allowLaunch is "0" then
+        if application "Mail" is not running then
+            error "MAIL_NOT_RUNNING" number 9001
+        end if
+    end if
+end ensureMailReady
+
+on isoDate(d)
+    if d is missing value then return ""
+    try
+        if _isoFmt is missing value then
+            set _isoFmt to current application's NSISO8601DateFormatter's alloc()'s init()
+            _isoFmt's setTimeZone:(current application's NSTimeZone's localTimeZone())
+        end if
+        return (_isoFmt's stringFromDate:d) as text
+    on error
+        return ""
+    end try
+end isoDate
+
+on epochToDate(epochStr)
+    set nsD to current application's NSDate's dateWithTimeIntervalSince1970:(epochStr as real)
+    return nsD as date
+end epochToDate
+
+on safeText(v)
+    if v is missing value then return ""
+    try
+        return v as text
+    on error
+        return ""
+    end try
+end safeText
+
+on safeIntText(v)
+    if v is missing value then return ""
+    try
+        set n to current application's NSNumber's numberWithLongLong:(v as real)
+        return (n's stringValue()) as text
+    on error
+        return ""
+    end try
+end safeIntText
+
+on boolStr(v)
+    try
+        if v is true then return "1"
+    end try
+    return "0"
+end boolStr
+
+on asList(v)
+    if v is missing value then return {}
+    if class of v is list then return v
+    return {v}
+end asList
+
+on asPropList(v, expectedLen)
+    if class of v is list then return v
+    if expectedLen is 1 then return {v}
+    return {}
+end asPropList
+
+on splitText(strVal, delim)
+    set prevDelims to AppleScript's text item delimiters
+    try
+        set AppleScript's text item delimiters to delim
+        set parts to text items of strVal
+        set AppleScript's text item delimiters to prevDelims
+        return parts
+    on error errMsg number errNum
+        set AppleScript's text item delimiters to prevDelims
+        error errMsg number errNum
+    end try
+end splitText
+
+on joinList(itemsList, delim)
+    set prevDelims to AppleScript's text item delimiters
+    try
+        set AppleScript's text item delimiters to delim
+        set outText to itemsList as text
+        set AppleScript's text item delimiters to prevDelims
+        return outText
+    on error errMsg number errNum
+        set AppleScript's text item delimiters to prevDelims
+        error errMsg number errNum
+    end try
+end joinList
+
+on isUnifiedAlias(acctQuery, mbPath)
+    if acctQuery is not "" then return false
+    if mbPath is "" or mbPath is "inbox" or mbPath is "sent" or mbPath is "sent mailbox" or mbPath is "drafts" or mbPath is "drafts mailbox" or mbPath is "junk" or mbPath is "spam" or mbPath is "junk mailbox" or mbPath is "trash" or mbPath is "deleted" or mbPath is "trash mailbox" then
+        return true
+    end if
+    return false
+end isUnifiedAlias
+
+on accountNameOfMailbox(mb)
+    tell application "Mail"
+        try
+            set acct to account of mb
+            if acct is missing value then return "On My Mac"
+            return name of acct as text
+        on error
+            return "On My Mac"
+        end try
+    end tell
+end accountNameOfMailbox
+
+on mailboxPath(mb)
+    tell application "Mail"
+        set parts to {}
+        set cur to mb
+        repeat 20 times
+            try
+                set mbName to name of cur as text
+            on error
+                exit repeat
+            end try
+            if mbName is "" then exit repeat
+            set beginning of parts to mbName
+            try
+                set parentObj to container of cur
+                if parentObj is missing value then exit repeat
+                if (class of parentObj is not mailbox) and (class of parentObj is not container) then exit repeat
+                set cur to parentObj
+            on error
+                exit repeat
+            end try
+        end repeat
+        return my joinList(parts, "/")
+    end tell
+end mailboxPath
+
+on resolveAccount(acctQuery)
+    tell application "Mail"
+        set accts to every account
+        repeat with a in accts
+            try
+                if (name of a as text) is acctQuery then return a
+            end try
+        end repeat
+        repeat with a in accts
+            try
+                set addrs to my asList(email addresses of a)
+                repeat with addr in addrs
+                    if (addr as text) is acctQuery then return a
+                end repeat
+            end try
+        end repeat
+        error "ACCOUNT_NOT_FOUND:" & acctQuery number 9002
+    end tell
+end resolveAccount
+
+on walkMailboxPath(rootMailboxes, pathParts)
+    tell application "Mail"
+        set candidates to rootMailboxes
+        set currentMb to missing value
+        repeat with partName in pathParts
+            set seg to partName as text
+            if seg is not "" then
+                set matchedMb to missing value
+                repeat with mb in candidates
+                    try
+                        if (name of mb as text) is seg then
+                            set matchedMb to mb
+                            exit repeat
+                        end if
+                    end try
+                end repeat
+                if matchedMb is missing value then return missing value
+                set currentMb to matchedMb
+                try
+                    set candidates to mailboxes of currentMb
+                on error
+                    set candidates to {}
+                end try
+            end if
+        end repeat
+        return currentMb
+    end tell
+end walkMailboxPath
+
+on findMailboxInTree(rootMailboxes, targetPath)
+    tell application "Mail"
+        set parts to my splitText(targetPath, "/")
+        set directMatch to my walkMailboxPath(rootMailboxes, parts)
+        if directMatch is not missing value then return directMatch
+        if (count of parts) is 1 then
+            repeat with mb in rootMailboxes
+                try
+                    set subMatch to my findMailboxInTree(mailboxes of mb, targetPath)
+                    if subMatch is not missing value then return subMatch
+                end try
+            end repeat
+        end if
+        return missing value
+    end tell
+end findMailboxInTree
+
+on resolveAccountMailbox(acct, cleanPath)
+    tell application "Mail"
+        set acctMbs to mailboxes of acct
+        set foundMb to my findMailboxInTree(acctMbs, cleanPath)
+        if foundMb is not missing value then return foundMb
+
+        -- Friendly localized/provider aliases for standard folders
+        set aliasList to {}
+        if cleanPath is "inbox" then
+            set aliasList to {"INBOX", "Posteingang"}
+        else if cleanPath is "sent" or cleanPath is "sent mailbox" then
+            set aliasList to {"Sent Messages", "Sent Mail", "Sent Items", "Sent", "Gesendet", "Gesendete Objekte", "Gesendete Elemente", "[Gmail]/Sent Mail", "[Google Mail]/Gesendet"}
+        else if cleanPath is "drafts" or cleanPath is "drafts mailbox" then
+            set aliasList to {"Drafts", "Entwürfe", "[Gmail]/Drafts", "[Google Mail]/Entwürfe"}
+        else if cleanPath is "junk" or cleanPath is "spam" or cleanPath is "junk mailbox" then
+            set aliasList to {"Junk", "Spam", "Spamverdacht", "Junk-E-Mail", "[Gmail]/Spam", "[Google Mail]/Spam"}
+        else if cleanPath is "trash" or cleanPath is "deleted" or cleanPath is "trash mailbox" then
+            set aliasList to {"Trash", "Deleted Messages", "Deleted Items", "Bin", "Papierkorb", "Gelöscht", "Gelöschte Elemente", "[Gmail]/Trash", "[Gmail]/Bin", "[Google Mail]/Papierkorb"}
+        end if
+
+        repeat with aliasName in aliasList
+            set foundMb to my findMailboxInTree(acctMbs, aliasName as text)
+            if foundMb is not missing value then return foundMb
+        end repeat
+        return missing value
+    end tell
+end resolveAccountMailbox
+
+on resolveMailbox(acctQuery, mbPath)
+    tell application "Mail"
+        set cleanPath to mbPath
+        if cleanPath is "" then set cleanPath to "inbox"
+
+        if acctQuery is "" then
+            if cleanPath is "inbox" then return inbox
+            if cleanPath is "sent" or cleanPath is "sent mailbox" then return sent mailbox
+            if cleanPath is "drafts" or cleanPath is "drafts mailbox" then return drafts mailbox
+            if cleanPath is "junk" or cleanPath is "spam" or cleanPath is "junk mailbox" then return junk mailbox
+            if cleanPath is "trash" or cleanPath is "deleted" or cleanPath is "trash mailbox" then return trash mailbox
+
+            -- Check local ("On My Mac") mailboxes first
+            set localMatch to my findMailboxInTree(every mailbox, cleanPath)
+            if localMatch is not missing value then return localMatch
+
+            -- Fallback: search accounts for this mailbox path
+            repeat with a in every account
+                set acctMatch to my resolveAccountMailbox(a, cleanPath)
+                if acctMatch is not missing value then return acctMatch
+            end repeat
+            error "MAILBOX_NOT_FOUND:" & cleanPath number 9003
+        else
+            if acctQuery is "On My Mac" then
+                set localMatch to my findMailboxInTree(every mailbox, cleanPath)
+                if localMatch is not missing value then return localMatch
+                error "MAILBOX_NOT_FOUND:On My Mac/" & cleanPath number 9003
+            end if
+            set acct to my resolveAccount(acctQuery)
+            set foundMb to my resolveAccountMailbox(acct, cleanPath)
+            if foundMb is not missing value then return foundMb
+            error "MAILBOX_NOT_FOUND:" & acctQuery & "/" & cleanPath number 9003
+        end if
+    end tell
+end resolveMailbox
+
+on serializeSummary(m, fieldSep)
+    tell application "Mail"
+        set mId to ""
+        set mSubj to ""
+        set mSender to ""
+        set mDate to ""
+        set mRead to "0"
+        set mFlag to "0"
+        set mAcct to ""
+        set mMbPath to ""
+        try
+            set mId to my safeIntText(id of m)
+        end try
+        try
+            set mSubj to my safeText(subject of m)
+        end try
+        try
+            set mSender to my safeText(sender of m)
+        end try
+        try
+            set mDate to my isoDate(date received of m)
+        end try
+        try
+            set mRead to my boolStr(read status of m)
+        end try
+        try
+            set mFlag to my boolStr(flagged status of m)
+        end try
+        try
+            set mMb to mailbox of m
+            set mAcct to my accountNameOfMailbox(mMb)
+            set mMbPath to my mailboxPath(mMb)
+        end try
+        return my joinList({mId, mSubj, mSender, mDate, mRead, mFlag, mAcct, mMbPath}, fieldSep)
+    end tell
+end serializeSummary
+
+on serializeRecipients(rcptList, itemSep, subSep)
+    tell application "Mail"
+        set outItems to {}
+        repeat with r in rcptList
+            set rName to ""
+            set rAddr to ""
+            try
+                set rName to my safeText(name of r)
+            end try
+            try
+                set rAddr to my safeText(address of r)
+            end try
+            set end of outItems to rName & subSep & rAddr
+        end repeat
+        return my joinList(outItems, itemSep)
+    end tell
+end serializeRecipients
+
+on serializeAttachments(attList, itemSep, subSep)
+    tell application "Mail"
+        set outItems to {}
+        repeat with a in attList
+            set aName to ""
+            set aMime to ""
+            set aSize to "0"
+            set aDown to "0"
+            try
+                set aName to my safeText(name of a)
+            end try
+            try
+                set aMime to my safeText(MIME type of a)
+            end try
+            try
+                set aSize to my safeIntText(file size of a)
+            end try
+            try
+                set aDown to my boolStr(downloaded of a)
+            end try
+            set end of outItems to my joinList({aName, aMime, aSize, aDown}, subSep)
+        end repeat
+        return my joinList(outItems, itemSep)
+    end tell
+end serializeAttachments
+
+on serializeFullMessage(m, includeHeaders, includeRaw, fieldSep, itemSep, subSep)
+    tell application "Mail"
+        set mId to ""
+        set mMsgId to ""
+        set mSubj to ""
+        set mSender to ""
+        set mReplyTo to ""
+        set mDateSent to ""
+        set mDateRecv to ""
+        set mRead to "0"
+        set mFlag to "0"
+        set mReplied to "0"
+        set mForwarded to "0"
+        set mSize to "0"
+        try
+            set mId to my safeIntText(id of m)
+        end try
+        try
+            set mMsgId to my safeText(message id of m)
+        end try
+        try
+            set mSubj to my safeText(subject of m)
+        end try
+        try
+            set mSender to my safeText(sender of m)
+        end try
+        try
+            set mReplyTo to my safeText(reply to of m)
+        end try
+        try
+            set mDateSent to my isoDate(date sent of m)
+        end try
+        try
+            set mDateRecv to my isoDate(date received of m)
+        end try
+        try
+            set mRead to my boolStr(read status of m)
+        end try
+        try
+            set mFlag to my boolStr(flagged status of m)
+        end try
+        try
+            set mReplied to my boolStr(was replied to of m)
+        end try
+        try
+            set mForwarded to my boolStr(was forwarded of m)
+        end try
+        try
+            set mSize to my safeIntText(message size of m)
+        end try
+        set mAcct to ""
+        set mMbPath to ""
+        try
+            set mMb to mailbox of m
+            set mAcct to my accountNameOfMailbox(mMb)
+            set mMbPath to my mailboxPath(mMb)
+        end try
+        set mTo to ""
+        try
+            set mTo to my serializeRecipients(to recipients of m, itemSep, subSep)
+        end try
+        set mCc to ""
+        try
+            set mCc to my serializeRecipients(cc recipients of m, itemSep, subSep)
+        end try
+        set mBcc to ""
+        try
+            set mBcc to my serializeRecipients(bcc recipients of m, itemSep, subSep)
+        end try
+        set mAtts to ""
+        try
+            set mAtts to my serializeAttachments(mail attachments of m, itemSep, subSep)
+        end try
+        set mBody to ""
+        try
+            set mBody to my safeText(content of m)
+        end try
+        set mHeaders to ""
+        if includeHeaders is "1" then
+            try
+                set mHeaders to my safeText(all headers of m)
+            end try
+        end if
+        set mRaw to ""
+        if includeRaw is "1" then
+            try
+                set mRaw to my safeText(source of m)
+            end try
+        end if
+        return my joinList({mId, mMsgId, mAcct, mMbPath, mSubj, mSender, mReplyTo, mTo, mCc, mBcc, mDateSent, mDateRecv, mRead, mFlag, mReplied, mForwarded, mSize, mAtts, mBody, mHeaders, mRaw}, fieldSep)
+    end tell
+end serializeFullMessage
+'''
+
+SCRIPT_ACCOUNTS = APPLESCRIPT_PREAMBLE + r'''
+on run argv
+    set allowLaunch to item 1 of argv
+    set recSep to item 2 of argv
+    set fieldSep to item 3 of argv
+    set itemSep to item 4 of argv
+    my ensureMailReady(allowLaunch)
+
+    tell application "Mail"
+        script accBuf
+            property outRows : {}
+        end script
+        repeat with a in every account
+            set aName to ""
+            set aId to ""
+            set aFullName to ""
+            set aEnabled to "0"
+            set aEmails to ""
+            try
+                set aName to my safeText(name of a)
+            end try
+            try
+                set aId to my safeText(id of a)
+            end try
+            try
+                set aFullName to my safeText(full name of a)
+            end try
+            try
+                set aEnabled to my boolStr(enabled of a)
+            end try
+            try
+                set addrList to my asList(email addresses of a)
+                set cleanAddrs to {}
+                repeat with addr in addrList
+                    set end of cleanAddrs to my safeText(addr)
+                end repeat
+                set aEmails to my joinList(cleanAddrs, itemSep)
+            end try
+            set end of accBuf's outRows to my joinList({aName, aId, aFullName, aEnabled, aEmails}, fieldSep)
+        end repeat
+        return my joinList(accBuf's outRows, recSep)
+    end tell
+end run
+'''
+
+SCRIPT_MAILBOXES = APPLESCRIPT_PREAMBLE + r'''
+script mbCollector
+    property outRows : {}
+end script
+
+on collectMailboxes(mbList, acctLabel, prefixPath, fieldSep, includeCounts)
+    tell application "Mail"
+        repeat with mb in mbList
+            set mbName to ""
+            try
+                set mbName to my safeText(name of mb)
+            end try
+            if prefixPath is "" then
+                set fullPath to mbName
+            else
+                set fullPath to prefixPath & "/" & mbName
+            end if
+            set uCount to "-1"
+            set mCount to "-1"
+            if includeCounts is "1" then
+                set uCount to "0"
+                set mCount to "0"
+                try
+                    set uCount to my safeIntText(unread count of mb)
+                end try
+                try
+                    set mCount to my safeIntText(count of messages of mb)
+                end try
+            end if
+            set end of mbCollector's outRows to my joinList({acctLabel, fullPath, uCount, mCount}, fieldSep)
+            try
+                set childMbs to mailboxes of mb
+                if (count of childMbs) > 0 then
+                    my collectMailboxes(childMbs, acctLabel, fullPath, fieldSep, includeCounts)
+                end if
+            end try
+        end repeat
+    end tell
+end collectMailboxes
+
+on run argv
+    set allowLaunch to item 1 of argv
+    set recSep to item 2 of argv
+    set fieldSep to item 3 of argv
+    set acctQuery to item 4 of argv
+    set includeCounts to item 5 of argv
+    my ensureMailReady(allowLaunch)
+
+    set mbCollector's outRows to {}
+
+    tell application "Mail"
+        if acctQuery is not "" then
+            if acctQuery is "On My Mac" then
+                my collectMailboxes(every mailbox, "On My Mac", "", fieldSep, includeCounts)
+            else
+                set a to my resolveAccount(acctQuery)
+                set aName to my safeText(name of a)
+                my collectMailboxes(mailboxes of a, aName, "", fieldSep, includeCounts)
+            end if
+        else
+            repeat with a in every account
+                set aName to my safeText(name of a)
+                try
+                    my collectMailboxes(mailboxes of a, aName, "", fieldSep, includeCounts)
+                end try
+            end repeat
+            try
+                set localMbs to every mailbox
+                if (count of localMbs) > 0 then
+                    my collectMailboxes(localMbs, "On My Mac", "", fieldSep, includeCounts)
+                end if
+            end try
+        end if
+        return my joinList(mbCollector's outRows, recSep)
+    end tell
+end run
+'''
+
+SCRIPT_LIST = APPLESCRIPT_PREAMBLE + r'''
+on run argv
+    set allowLaunch to item 1 of argv
+    set recSep to item 2 of argv
+    set fieldSep to item 3 of argv
+    set acctQuery to item 4 of argv
+    set mbPath to item 5 of argv
+    set onlyUnread to item 6 of argv
+    set onlyFlagged to item 7 of argv
+    set sinceEpoch to item 8 of argv
+    set limitNum to (item 9 of argv) as integer
+    set offsetNum to (item 10 of argv) as integer
+    set scanLimit to (item 11 of argv) as integer
+    my ensureMailReady(allowLaunch)
+
+    set hasSince to (sinceEpoch is not "")
+    set sinceDate to missing value
+    if hasSince then
+        set sinceDate to my epochToDate(sinceEpoch)
+    end if
+
+    tell application "Mail"
+        set mb to my resolveMailbox(acctQuery, mbPath)
+        set resolvedAcct to my accountNameOfMailbox(mb)
+        set resolvedPath to my mailboxPath(mb)
+        set isUnified to my isUnifiedAlias(acctQuery, mbPath)
+        if isUnified then
+            set resolvedAcct to "Unified"
+        end if
+
+        script buf
+            property idList : {}
+            property subjList : {}
+            property senderList : {}
+            property dateList : {}
+            property readList : {}
+            property flagList : {}
+            property mbList : {}
+            property matchIdxList : {}
+            property outRows : {}
+        end script
+
+        set mbTotal to count of messages of mb
+        set reportedTotal to mbTotal
+        set totalExact to "1"
+        set scannedCount to 0
+        set hasMore to "0"
+
+        if onlyUnread is "0" and onlyFlagged is "0" and (not hasSince) then
+            -- Unfiltered fast path: chunked bulk fetch (max 200 per IPC batch) + O(1) indexing
+            set startIdx to offsetNum + 1
+            if mbTotal > 0 and startIdx ≤ mbTotal and limitNum > 0 then
+                set targetEnd to offsetNum + limitNum
+                if targetEnd > mbTotal then set targetEnd to mbTotal
+                set chunkSize to 200
+                set chunkStart to startIdx
+
+                repeat while chunkStart ≤ targetEnd
+                    set chunkEnd to chunkStart + chunkSize - 1
+                    if chunkEnd > targetEnd then set chunkEnd to targetEnd
+                    set expectedLen to chunkEnd - chunkStart + 1
+                    set scannedCount to scannedCount + expectedLen
+
+                    set batchOk to true
+                    try
+                        set buf's idList to my asPropList(id of messages chunkStart thru chunkEnd of mb, expectedLen)
+                        set buf's subjList to my asPropList(subject of messages chunkStart thru chunkEnd of mb, expectedLen)
+                        set buf's senderList to my asPropList(sender of messages chunkStart thru chunkEnd of mb, expectedLen)
+                        set buf's dateList to my asPropList(date received of messages chunkStart thru chunkEnd of mb, expectedLen)
+                        set buf's readList to my asPropList(read status of messages chunkStart thru chunkEnd of mb, expectedLen)
+                        set buf's flagList to my asPropList(flagged status of messages chunkStart thru chunkEnd of mb, expectedLen)
+                        if isUnified then
+                            set buf's mbList to my asPropList(mailbox of messages chunkStart thru chunkEnd of mb, expectedLen)
+                        end if
+                        if (count of buf's idList) ≠ expectedLen or (count of buf's subjList) ≠ expectedLen or (count of buf's senderList) ≠ expectedLen or (count of buf's dateList) ≠ expectedLen or (count of buf's readList) ≠ expectedLen or (count of buf's flagList) ≠ expectedLen then
+                            set batchOk to false
+                        end if
+                        if isUnified and (count of buf's mbList) ≠ expectedLen then
+                            set batchOk to false
+                        end if
+                    on error
+                        set batchOk to false
+                    end try
+
+                    if batchOk then
+                        repeat with i from 1 to expectedLen
+                            set mId to my safeIntText(item i of buf's idList)
+                            set mSubj to my safeText(item i of buf's subjList)
+                            set mSender to my safeText(item i of buf's senderList)
+                            set mDate to my isoDate(item i of buf's dateList)
+                            set mRead to my boolStr(item i of buf's readList)
+                            set mFlag to my boolStr(item i of buf's flagList)
+                            if isUnified then
+                                set mAcct to ""
+                                set mMbPath to ""
+                                try
+                                    set msgMb to item i of buf's mbList
+                                    set mAcct to my accountNameOfMailbox(msgMb)
+                                    set mMbPath to my mailboxPath(msgMb)
+                                end try
+                            else
+                                set mAcct to resolvedAcct
+                                set mMbPath to resolvedPath
+                            end if
+                            set end of buf's outRows to my joinList({mId, mSubj, mSender, mDate, mRead, mFlag, mAcct, mMbPath}, fieldSep)
+                        end repeat
+                    else
+                        -- Concurrent modification fallback: serialize safely one by one
+                        repeat with idx from chunkStart to chunkEnd
+                            try
+                                set end of buf's outRows to my serializeSummary(message idx of mb, fieldSep)
+                            end try
+                        end repeat
+                    end if
+
+                    set chunkStart to chunkEnd + 1
+                end repeat
+            end if
+            if (offsetNum + (count of buf's outRows)) < mbTotal then
+                set hasMore to "1"
+            end if
+        else
+            -- Filtered path: chunked bulk-property scan with chunk-level field reuse
+            set knownUnread to -1
+            if onlyUnread is "1" then
+                try
+                    set knownUnread to unread count of mb
+                end try
+            end if
+
+            if knownUnread is 0 or mbTotal is 0 then
+                set reportedTotal to 0
+                set totalExact to "1"
+                set hasMore to "0"
+            else if limitNum ≤ 0 then
+                -- Preserve known unread count when limit=0; avoid full scan
+                if knownUnread ≥ 0 and onlyFlagged is "0" and (not hasSince) then
+                    set reportedTotal to knownUnread
+                    set totalExact to "1"
+                    if knownUnread > offsetNum then set hasMore to "1"
+                else
+                    set reportedTotal to 0
+                    set totalExact to "0"
+                    set hasMore to "1"
+                end if
+            else
+                set scanCap to mbTotal
+                if scanLimit > 0 and scanCap > scanLimit then set scanCap to scanLimit
+                set chunkSize to 100
+                set chunkStart to 1
+                set matchSeen to 0
+                set stoppedEarly to false
+
+                repeat while chunkStart ≤ scanCap and (count of buf's outRows) < limitNum
+                    set chunkEnd to chunkStart + chunkSize - 1
+                    if chunkEnd > scanCap then set chunkEnd to scanCap
+                    set chunkLen to chunkEnd - chunkStart + 1
+
+                    set chunkFilterOk to true
+                    try
+                        if onlyUnread is "1" then
+                            set buf's readList to my asPropList(read status of messages chunkStart thru chunkEnd of mb, chunkLen)
+                            if (count of buf's readList) ≠ chunkLen then set chunkFilterOk to false
+                        end if
+                        if chunkFilterOk and onlyFlagged is "1" then
+                            set buf's flagList to my asPropList(flagged status of messages chunkStart thru chunkEnd of mb, chunkLen)
+                            if (count of buf's flagList) ≠ chunkLen then set chunkFilterOk to false
+                        end if
+                        if chunkFilterOk and hasSince then
+                            set buf's dateList to my asPropList(date received of messages chunkStart thru chunkEnd of mb, chunkLen)
+                            if (count of buf's dateList) ≠ chunkLen then set chunkFilterOk to false
+                        end if
+                    on error
+                        set chunkFilterOk to false
+                    end try
+
+                    if not chunkFilterOk then
+                        -- Concurrent modification fallback for this chunk
+                        repeat with idx from chunkStart to chunkEnd
+                            if (count of buf's outRows) ≥ limitNum then
+                                set stoppedEarly to true
+                                exit repeat
+                            end if
+                            set scannedCount to scannedCount + 1
+                            try
+                                set m to message idx of mb
+                                set ok to true
+                                if onlyUnread is "1" then
+                                    if (read status of m) is not false then set ok to false
+                                end if
+                                if ok and onlyFlagged is "1" then
+                                    if (flagged status of m) is not true then set ok to false
+                                end if
+                                if ok and hasSince then
+                                    if (date received of m) < sinceDate then set ok to false
+                                end if
+                                if ok then
+                                    set matchSeen to matchSeen + 1
+                                    if matchSeen > offsetNum then
+                                        set end of buf's outRows to my serializeSummary(m, fieldSep)
+                                    end if
+                                end if
+                            end try
+                        end repeat
+                    else
+                        set buf's matchIdxList to {}
+                        repeat with k from 1 to chunkLen
+                            set scannedCount to scannedCount + 1
+                            set ok to true
+                            if onlyUnread is "1" then
+                                if (item k of buf's readList) is not false then set ok to false
+                            end if
+                            if ok and onlyFlagged is "1" then
+                                if (item k of buf's flagList) is not true then set ok to false
+                            end if
+                            if ok and hasSince then
+                                try
+                                    if (item k of buf's dateList) < sinceDate then set ok to false
+                                on error
+                                    set ok to false
+                                end try
+                            end if
+                            if ok then
+                                set matchSeen to matchSeen + 1
+                                if matchSeen > offsetNum then
+                                    set end of buf's matchIdxList to k
+                                    if ((count of buf's outRows) + (count of buf's matchIdxList)) ≥ limitNum then
+                                        set stoppedEarly to true
+                                        exit repeat
+                                    end if
+                                end if
+                            end if
+                        end repeat
+
+                        set hitCount to count of buf's matchIdxList
+                        if hitCount > 0 then
+                            if hitCount ≥ 3 then
+                                -- Bulk-fetch remaining fields once for the chunk (saves ~8 AppleEvents/match)
+                                set chunkFetchOk to true
+                                try
+                                    set buf's idList to my asPropList(id of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                    set buf's subjList to my asPropList(subject of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                    set buf's senderList to my asPropList(sender of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                    if not hasSince then
+                                        set buf's dateList to my asPropList(date received of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                    end if
+                                    if onlyUnread is "0" then
+                                        set buf's readList to my asPropList(read status of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                    end if
+                                    if onlyFlagged is "0" then
+                                        set buf's flagList to my asPropList(flagged status of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                    end if
+                                    if isUnified then
+                                        set buf's mbList to my asPropList(mailbox of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                    end if
+                                    if (count of buf's idList) ≠ chunkLen or (count of buf's subjList) ≠ chunkLen or (count of buf's senderList) ≠ chunkLen or (count of buf's dateList) ≠ chunkLen or (count of buf's readList) ≠ chunkLen or (count of buf's flagList) ≠ chunkLen then
+                                        set chunkFetchOk to false
+                                    end if
+                                    if isUnified and (count of buf's mbList) ≠ chunkLen then
+                                        set chunkFetchOk to false
+                                    end if
+                                on error
+                                    set chunkFetchOk to false
+                                end try
+
+                                if chunkFetchOk then
+                                    repeat with h from 1 to hitCount
+                                        set k to item h of buf's matchIdxList
+                                        set mId to my safeIntText(item k of buf's idList)
+                                        set mSubj to my safeText(item k of buf's subjList)
+                                        set mSender to my safeText(item k of buf's senderList)
+                                        set mDate to my isoDate(item k of buf's dateList)
+                                        set mRead to my boolStr(item k of buf's readList)
+                                        set mFlag to my boolStr(item k of buf's flagList)
+                                        if isUnified then
+                                            set mAcct to ""
+                                            set mMbPath to ""
+                                            try
+                                                set msgMb to item k of buf's mbList
+                                                set mAcct to my accountNameOfMailbox(msgMb)
+                                                set mMbPath to my mailboxPath(msgMb)
+                                            end try
+                                        else
+                                            set mAcct to resolvedAcct
+                                            set mMbPath to resolvedPath
+                                        end if
+                                        set end of buf's outRows to my joinList({mId, mSubj, mSender, mDate, mRead, mFlag, mAcct, mMbPath}, fieldSep)
+                                    end repeat
+                                else
+                                    repeat with h from 1 to hitCount
+                                        set msgIdx to chunkStart + (item h of buf's matchIdxList) - 1
+                                        try
+                                            set end of buf's outRows to my serializeSummary(message msgIdx of mb, fieldSep)
+                                        end try
+                                    end repeat
+                                end if
+                            else
+                                -- 1-2 matches in chunk: direct serialize is cheaper than 6 extra bulk IPCs
+                                repeat with h from 1 to hitCount
+                                    set msgIdx to chunkStart + (item h of buf's matchIdxList) - 1
+                                    try
+                                        set end of buf's outRows to my serializeSummary(message msgIdx of mb, fieldSep)
+                                    end try
+                                end repeat
+                            end if
+                        end if
+                    end if
+
+                    if knownUnread > 0 and onlyFlagged is "0" and (not hasSince) and matchSeen ≥ knownUnread then
+                        exit repeat
+                    end if
+                    set chunkStart to chunkEnd + 1
+                end repeat
+
+                if knownUnread ≥ 0 and onlyFlagged is "0" and (not hasSince) then
+                    set reportedTotal to knownUnread
+                    set totalExact to "1"
+                    if (offsetNum + (count of buf's outRows)) < knownUnread then
+                        set hasMore to "1"
+                    end if
+                else if (not stoppedEarly) and scannedCount ≥ mbTotal then
+                    set reportedTotal to matchSeen
+                    set totalExact to "1"
+                    set hasMore to "0"
+                else
+                    set reportedTotal to matchSeen
+                    set totalExact to "0"
+                    if scannedCount < mbTotal or stoppedEarly then
+                        set hasMore to "1"
+                    end if
+                end if
+            end if
+        end if
+
+        set metaRow to my joinList({resolvedAcct, resolvedPath, my safeIntText(reportedTotal), my safeIntText(mbTotal), my safeIntText(scannedCount), totalExact, hasMore}, fieldSep)
+        set outputRows to {metaRow} & (buf's outRows)
+        return my joinList(outputRows, recSep)
+    end tell
+end run
+'''
+
+SCRIPT_SEARCH = APPLESCRIPT_PREAMBLE + r'''
+on run argv
+    set allowLaunch to item 1 of argv
+    set recSep to item 2 of argv
+    set fieldSep to item 3 of argv
+    set acctQuery to item 4 of argv
+    set mbPath to item 5 of argv
+    set queryText to item 6 of argv
+    set searchField to item 7 of argv
+    set onlyUnread to item 8 of argv
+    set onlyFlagged to item 9 of argv
+    set sinceEpoch to item 10 of argv
+    set limitNum to (item 11 of argv) as integer
+    set scanLimit to (item 12 of argv) as integer
+    my ensureMailReady(allowLaunch)
+
+    set hasSince to (sinceEpoch is not "")
+    set sinceDate to missing value
+    if hasSince then
+        set sinceDate to my epochToDate(sinceEpoch)
+    end if
+
+    tell application "Mail"
+        set mb to my resolveMailbox(acctQuery, mbPath)
+        set resolvedAcct to my accountNameOfMailbox(mb)
+        set resolvedPath to my mailboxPath(mb)
+        set isUnified to my isUnifiedAlias(acctQuery, mbPath)
+        if isUnified then
+            set resolvedAcct to "Unified"
+        end if
+
+        script buf
+            property idList : {}
+            property subjList : {}
+            property senderList : {}
+            property dateList : {}
+            property readList : {}
+            property flagList : {}
+            property mbList : {}
+            property matchIdxList : {}
+            property outRows : {}
+        end script
+
+        set totalMatches to 0
+        set scannedCount to 0
+        set mbTotal to count of messages of mb
+        set stoppedEarly to false
+
+        set skipAll to false
+        if mbTotal is 0 or limitNum ≤ 0 then set skipAll to true
+        if (not skipAll) and onlyUnread is "1" then
+            try
+                if (unread count of mb) is 0 then set skipAll to true
+            end try
+        end if
+
+        if not skipAll then
+            set scanCap to mbTotal
+            if scanLimit > 0 and scanCap > scanLimit then set scanCap to scanLimit
+
+            set needSubj to (searchField is "subject" or searchField is "header" or searchField is "all")
+            set needSender to (searchField is "sender" or searchField is "header" or searchField is "all")
+            set needBody to (searchField is "body" or searchField is "all")
+
+            set chunkSize to 100
+            set chunkStart to 1
+
+            repeat while chunkStart ≤ scanCap and (count of buf's outRows) < limitNum
+                set chunkEnd to chunkStart + chunkSize - 1
+                if chunkEnd > scanCap then set chunkEnd to scanCap
+                set chunkLen to chunkEnd - chunkStart + 1
+
+                set chunkOk to true
+                try
+                    if onlyUnread is "1" then
+                        set buf's readList to my asPropList(read status of messages chunkStart thru chunkEnd of mb, chunkLen)
+                        if (count of buf's readList) ≠ chunkLen then set chunkOk to false
+                    end if
+                    if chunkOk and onlyFlagged is "1" then
+                        set buf's flagList to my asPropList(flagged status of messages chunkStart thru chunkEnd of mb, chunkLen)
+                        if (count of buf's flagList) ≠ chunkLen then set chunkOk to false
+                    end if
+                    if chunkOk and hasSince then
+                        set buf's dateList to my asPropList(date received of messages chunkStart thru chunkEnd of mb, chunkLen)
+                        if (count of buf's dateList) ≠ chunkLen then set chunkOk to false
+                    end if
+                    if chunkOk and needSubj then
+                        set buf's subjList to my asPropList(subject of messages chunkStart thru chunkEnd of mb, chunkLen)
+                        if (count of buf's subjList) ≠ chunkLen then set chunkOk to false
+                    end if
+                    if chunkOk and needSender then
+                        set buf's senderList to my asPropList(sender of messages chunkStart thru chunkEnd of mb, chunkLen)
+                        if (count of buf's senderList) ≠ chunkLen then set chunkOk to false
+                    end if
+                on error
+                    set chunkOk to false
+                end try
+
+                if not chunkOk then
+                    repeat with idx from chunkStart to chunkEnd
+                        if (count of buf's outRows) ≥ limitNum then
+                            set stoppedEarly to true
+                            exit repeat
+                        end if
+                        set scannedCount to scannedCount + 1
+                        try
+                            set m to message idx of mb
+                            set passFilter to true
+                            if onlyUnread is "1" then
+                                if (read status of m) is not false then set passFilter to false
+                            end if
+                            if passFilter and onlyFlagged is "1" then
+                                if (flagged status of m) is not true then set passFilter to false
+                            end if
+                            if passFilter and hasSince then
+                                if (date received of m) < sinceDate then set passFilter to false
+                            end if
+                            if passFilter then
+                                set isHit to false
+                                if needSubj then
+                                    if (my safeText(subject of m)) contains queryText then set isHit to true
+                                end if
+                                if (not isHit) and needSender then
+                                    if (my safeText(sender of m)) contains queryText then set isHit to true
+                                end if
+                                if (not isHit) and needBody then
+                                    if (my safeText(content of m)) contains queryText then set isHit to true
+                                end if
+                                if isHit then
+                                    set totalMatches to totalMatches + 1
+                                    set end of buf's outRows to my serializeSummary(m, fieldSep)
+                                end if
+                            end if
+                        end try
+                    end repeat
+                else
+                    set buf's matchIdxList to {}
+                    repeat with k from 1 to chunkLen
+                        if ((count of buf's outRows) + (count of buf's matchIdxList)) ≥ limitNum then
+                            set stoppedEarly to true
+                            exit repeat
+                        end if
+                        set scannedCount to scannedCount + 1
+
+                        set passFilter to true
+                        if onlyUnread is "1" then
+                            if (item k of buf's readList) is not false then set passFilter to false
+                        end if
+                        if passFilter and onlyFlagged is "1" then
+                            if (item k of buf's flagList) is not true then set passFilter to false
+                        end if
+                        if passFilter and hasSince then
+                            try
+                                if (item k of buf's dateList) < sinceDate then set passFilter to false
+                            on error
+                                set passFilter to false
+                            end try
+                        end if
+
+                        if passFilter then
+                            set isHit to false
+                            if needSubj then
+                                if (my safeText(item k of buf's subjList)) contains queryText then set isHit to true
+                            end if
+                            if (not isHit) and needSender then
+                                if (my safeText(item k of buf's senderList)) contains queryText then set isHit to true
+                            end if
+                            if (not isHit) and needBody then
+                                set msgIdx to chunkStart + k - 1
+                                try
+                                    if (my safeText(content of message msgIdx of mb)) contains queryText then set isHit to true
+                                end try
+                            end if
+                            if isHit then
+                                set totalMatches to totalMatches + 1
+                                set end of buf's matchIdxList to k
+                            end if
+                        end if
+                    end repeat
+
+                    set hitCount to count of buf's matchIdxList
+                    if hitCount > 0 then
+                        if hitCount ≥ 3 then
+                            set chunkFetchOk to true
+                            try
+                                set buf's idList to my asPropList(id of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                if not needSubj then
+                                    set buf's subjList to my asPropList(subject of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                end if
+                                if not needSender then
+                                    set buf's senderList to my asPropList(sender of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                end if
+                                if not hasSince then
+                                    set buf's dateList to my asPropList(date received of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                end if
+                                if onlyUnread is "0" then
+                                    set buf's readList to my asPropList(read status of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                end if
+                                if onlyFlagged is "0" then
+                                    set buf's flagList to my asPropList(flagged status of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                end if
+                                if isUnified then
+                                    set buf's mbList to my asPropList(mailbox of messages chunkStart thru chunkEnd of mb, chunkLen)
+                                end if
+                                if (count of buf's idList) ≠ chunkLen or (count of buf's subjList) ≠ chunkLen or (count of buf's senderList) ≠ chunkLen or (count of buf's dateList) ≠ chunkLen or (count of buf's readList) ≠ chunkLen or (count of buf's flagList) ≠ chunkLen then
+                                    set chunkFetchOk to false
+                                end if
+                                if isUnified and (count of buf's mbList) ≠ chunkLen then
+                                    set chunkFetchOk to false
+                                end if
+                            on error
+                                set chunkFetchOk to false
+                            end try
+
+                            if chunkFetchOk then
+                                repeat with h from 1 to hitCount
+                                    set k to item h of buf's matchIdxList
+                                    set mId to my safeIntText(item k of buf's idList)
+                                    set mSubj to my safeText(item k of buf's subjList)
+                                    set mSender to my safeText(item k of buf's senderList)
+                                    set mDate to my isoDate(item k of buf's dateList)
+                                    set mRead to my boolStr(item k of buf's readList)
+                                    set mFlag to my boolStr(item k of buf's flagList)
+                                    if isUnified then
+                                        set mAcct to ""
+                                        set mMbPath to ""
+                                        try
+                                            set msgMb to item k of buf's mbList
+                                            set mAcct to my accountNameOfMailbox(msgMb)
+                                            set mMbPath to my mailboxPath(msgMb)
+                                        end try
+                                    else
+                                        set mAcct to resolvedAcct
+                                        set mMbPath to resolvedPath
+                                    end if
+                                    set end of buf's outRows to my joinList({mId, mSubj, mSender, mDate, mRead, mFlag, mAcct, mMbPath}, fieldSep)
+                                end repeat
+                            else
+                                repeat with h from 1 to hitCount
+                                    set msgIdx to chunkStart + (item h of buf's matchIdxList) - 1
+                                    try
+                                        set end of buf's outRows to my serializeSummary(message msgIdx of mb, fieldSep)
+                                    end try
+                                end repeat
+                            end if
+                        else
+                            repeat with h from 1 to hitCount
+                                set msgIdx to chunkStart + (item h of buf's matchIdxList) - 1
+                                try
+                                    set end of buf's outRows to my serializeSummary(message msgIdx of mb, fieldSep)
+                                end try
+                            end repeat
+                        end if
+                    end if
+                end if
+
+                set chunkStart to chunkEnd + 1
+            end repeat
+        end if
+
+        set totalExact to "0"
+        set hasMore to "1"
+        if (not stoppedEarly) and scannedCount ≥ mbTotal then
+            set totalExact to "1"
+            set hasMore to "0"
+        end if
+
+        set metaRow to my joinList({resolvedAcct, resolvedPath, my safeIntText(totalMatches), my safeIntText(mbTotal), my safeIntText(scannedCount), totalExact, hasMore}, fieldSep)
+        set outputRows to {metaRow} & (buf's outRows)
+        return my joinList(outputRows, recSep)
+    end tell
+end run
+'''
+
+SCRIPT_READ = APPLESCRIPT_PREAMBLE + r'''
+on findInMailbox(mb, isNumericId, targetNum, targetStr, bracketedStr)
+    tell application "Mail"
+        try
+            if isNumericId is "1" then
+                return (first message of mb whose id is targetNum)
+            else
+                return (first message of mb whose message id is targetStr or message id is bracketedStr)
+            end if
+        on error
+            return missing value
+        end try
+    end tell
+end findInMailbox
+
+on findInTreeSkipping(mbList, isNumericId, targetNum, targetStr, bracketedStr, skipNames)
+    tell application "Mail"
+        repeat with mb in mbList
+            set mbName to ""
+            try
+                set mbName to name of mb as text
+            end try
+            if skipNames does not contain mbName then
+                set hit to my findInMailbox(mb, isNumericId, targetNum, targetStr, bracketedStr)
+                if hit is not missing value then return hit
+            end if
+            try
+                set kids to mailboxes of mb
+                if (count of kids) > 0 then
+                    set childHit to my findInTreeSkipping(kids, isNumericId, targetNum, targetStr, bracketedStr, skipNames)
+                    if childHit is not missing value then return childHit
+                end if
+            end try
+        end repeat
+        return missing value
+    end tell
+end findInTreeSkipping
+
+on run argv
+    set allowLaunch to item 1 of argv
+    set fieldSep to item 2 of argv
+    set itemSep to item 3 of argv
+    set subSep to item 4 of argv
+    set targetRaw to item 5 of argv
+    set isNumericId to item 6 of argv
+    set acctQuery to item 7 of argv
+    set mbPath to item 8 of argv
+    set includeHeaders to item 9 of argv
+    set includeRaw to item 10 of argv
+    my ensureMailReady(allowLaunch)
+
+    set targetNum to 0
+    if isNumericId is "1" then
+        set numReal to targetRaw as real
+        if numReal ≤ 536870911 then
+            set targetNum to targetRaw as integer
+        else
+            set targetNum to numReal
+        end if
+    end if
+    set bracketedStr to "<" & targetRaw & ">"
+
+    tell application "Mail"
+        set foundMsg to missing value
+
+        if mbPath is not "" then
+            set targetMb to my resolveMailbox(acctQuery, mbPath)
+            set foundMsg to my findInMailbox(targetMb, isNumericId, targetNum, targetRaw, bracketedStr)
+        else if acctQuery is not "" then
+            -- Account hint without mailbox: check account's INBOX first, then all mailboxes in that account
+            if acctQuery is "On My Mac" then
+                set foundMsg to my findInTreeSkipping(every mailbox, isNumericId, targetNum, targetRaw, bracketedStr, {})
+            else
+                set acct to my resolveAccount(acctQuery)
+                set inboxMb to my resolveAccountMailbox(acct, "inbox")
+                set skipList to {}
+                if inboxMb is not missing value then
+                    set foundMsg to my findInMailbox(inboxMb, isNumericId, targetNum, targetRaw, bracketedStr)
+                    try
+                        set end of skipList to (name of inboxMb as text)
+                    end try
+                end if
+                if foundMsg is missing value then
+                    set foundMsg to my findInTreeSkipping(mailboxes of acct, isNumericId, targetNum, targetRaw, bracketedStr, skipList)
+                end if
+            end if
+        else
+            -- Check standard top-level mailboxes first (fast path)
+            repeat with specialMb in {inbox, sent mailbox, drafts mailbox, junk mailbox, trash mailbox}
+                set foundMsg to my findInMailbox(specialMb, isNumericId, targetNum, targetRaw, bracketedStr)
+                if foundMsg is not missing value then exit repeat
+            end repeat
+
+            -- Fallback: walk non-standard account mailboxes without re-scanning standard ones
+            if foundMsg is missing value then
+                set stdNames to {"INBOX", "Posteingang", "Sent", "Sent Messages", "Sent Mail", "Sent Items", "Gesendet", "Drafts", "Entwürfe", "Junk", "Spam", "Spamverdacht", "Trash", "Deleted Messages", "Deleted Items", "Bin", "Papierkorb", "Gelöscht"}
+                repeat with a in every account
+                    try
+                        set foundMsg to my findInTreeSkipping(mailboxes of a, isNumericId, targetNum, targetRaw, bracketedStr, stdNames)
+                        if foundMsg is not missing value then exit repeat
+                    end try
+                end repeat
+            end if
+
+            -- Fallback: local "On My Mac" mailboxes
+            if foundMsg is missing value then
+                try
+                    set foundMsg to my findInTreeSkipping(every mailbox, isNumericId, targetNum, targetRaw, bracketedStr, {})
+                end try
+            end if
+        end if
+
+        if foundMsg is missing value then
+            error "MESSAGE_NOT_FOUND:" & targetRaw number 9004
+        end if
+
+        return my serializeFullMessage(foundMsg, includeHeaders, includeRaw, fieldSep, itemSep, subSep)
+    end tell
+end run
+'''
+
+SCRIPT_SELECTED = APPLESCRIPT_PREAMBLE + r'''
+on run argv
+    set allowLaunch to item 1 of argv
+    set recSep to item 2 of argv
+    set fieldSep to item 3 of argv
+    set itemSep to item 4 of argv
+    set subSep to item 5 of argv
+    set limitNum to (item 6 of argv) as integer
+    set includeHeaders to item 7 of argv
+    set includeRaw to item 8 of argv
+    my ensureMailReady(allowLaunch)
+
+    tell application "Mail"
+        set selMsgs to {}
+        try
+            set selMsgs to my asList(selection)
+        end try
+        set totalSel to count of selMsgs
+        set rows to {}
+        set endIdx to limitNum
+        if endIdx > totalSel then set endIdx to totalSel
+        if endIdx > 0 then
+            repeat with i from 1 to endIdx
+                try
+                    set m to item i of selMsgs
+                    set end of rows to my serializeFullMessage(m, includeHeaders, includeRaw, fieldSep, itemSep, subSep)
+                end try
+            end repeat
+        end if
+        set metaRow to my safeIntText(totalSel)
+        set outputRows to {metaRow} & rows
+        return my joinList(outputRows, recSep)
+    end tell
+end run
+'''
+
+ALL_SCRIPTS = {
+    "accounts": SCRIPT_ACCOUNTS,
+    "mailboxes": SCRIPT_MAILBOXES,
+    "list": SCRIPT_LIST,
+    "search": SCRIPT_SEARCH,
+    "read": SCRIPT_READ,
+    "selected": SCRIPT_SELECTED,
+}
+
+
+# ---------------------------------------------------------------------------
+# Errors & osascript runner
+# ---------------------------------------------------------------------------
+
+class MailReadError(RuntimeError):
+    """Structured error raised for user-facing failures."""
+
+
+@dataclass(frozen=True)
+class Delimiters:
+    rec: str
+    field: str
+    item: str
+    sub: str
+
+    @classmethod
+    def generate(cls) -> "Delimiters":
+        tok = secrets.token_hex(6)
+        return cls(
+            rec=f"\x1e__MRR_{tok}__\x1e",
+            field=f"\x1f__MRF_{tok}__\x1f",
+            item=f"\x1d__MRI_{tok}__\x1d",
+            sub=f"\x1c__MRS_{tok}__\x1c",
+        )
+
+
+def validate_timeout(timeout: float) -> float:
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise MailReadError("--timeout must be a positive finite number.")
+    return timeout
+
+
+def translate_osascript_error(stderr: str) -> str:
+    text = stderr.strip()
+    if "MAIL_NOT_RUNNING" in text:
+        return (
+            "Mail.app is not running. Open Mail.app first, or re-run with "
+            "--launch to allow starting it."
+        )
+    if "-1743" in text or "Not authorized to send Apple events" in text:
+        return (
+            "macOS denied Automation access to Mail.app (-1743). Grant "
+            "permission in System Settings > Privacy & Security > Automation "
+            "for your terminal/agent host to control Mail."
+        )
+    m = re.search(r"ACCOUNT_NOT_FOUND:([^\n]+?)(?:\s*\(\d+\))?$", text, flags=re.MULTILINE)
+    if m:
+        return f"Account not found: {m.group(1).strip()}. Run `mailread accounts` to list available accounts."
+    m = re.search(r"MAILBOX_NOT_FOUND:([^\n]+?)(?:\s*\(\d+\))?$", text, flags=re.MULTILINE)
+    if m:
+        return f"Mailbox not found: {m.group(1).strip()}. Run `mailread mailboxes` to list available mailboxes."
+    m = re.search(r"MESSAGE_NOT_FOUND:([^\n]+?)(?:\s*\(\d+\))?$", text, flags=re.MULTILINE)
+    if m:
+        return f"Message not found: {m.group(1).strip()}."
+    if 'Can\'t get application "Mail"' in text or "-10814" in text:
+        return "macOS Mail.app could not be found."
+    return f"osascript failed: {text or 'unknown error'}"
+
+
+def run_osascript(script: str, args: list[str], timeout: float) -> str:
+    validate_timeout(timeout)
+    cmd = ["/usr/bin/osascript", "-", *args]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=script.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise MailReadError("/usr/bin/osascript not found (this CLI requires macOS).") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise MailReadError(
+            f"Timed out waiting for Mail.app after {timeout:g}s. "
+            "Try a smaller --limit, a specific --account/--mailbox, or a larger --timeout."
+        ) from exc
+
+    stderr = proc.stderr.decode("utf-8", errors="replace")
+    if proc.returncode != 0:
+        raise MailReadError(translate_osascript_error(stderr))
+
+    # osascript appends exactly one trailing LF; preserve all other bytes (e.g. CRLF in --raw)
+    out = proc.stdout.decode("utf-8", errors="replace")
+    if out.endswith("\n"):
+        out = out[:-1]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Date/time parsing helpers
+# ---------------------------------------------------------------------------
+
+def _normalize_iso_for_py39(spec: str) -> str:
+    """Normalize valid ISO-8601 strings for Python 3.9 datetime.fromisoformat()."""
+    s = spec.strip()
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    # Convert colonless timezone offset ±HHMM -> ±HH:MM
+    s = re.sub(r"([+-])(\d{2})(\d{2})$", r"\1\2:\3", s)
+    # Normalize fractional seconds of arbitrary length to 6 digits
+    def _pad_frac(match: re.Match) -> str:
+        frac = match.group(1)
+        return "." + (frac[:6]).ljust(6, "0")
+    s = re.sub(r"\.(\d+)(?=(?:[+-]\d{2}:\d{2})?$)", _pad_frac, s)
+    return s
+
+
+def parse_since(spec: str, now: dt.datetime | None = None) -> int:
+    """Parse --since value into a Unix epoch timestamp (seconds)."""
+    raw = spec.strip().lower()
+    if not raw:
+        raise MailReadError("--since value cannot be empty.")
+
+    local_now = now or dt.datetime.now().astimezone()
+
+    if raw in ("today", "yesterday"):
+        base_date = local_now.date()
+        if raw == "yesterday":
+            base_date = base_date - dt.timedelta(days=1)
+        midnight = dt.datetime(base_date.year, base_date.month, base_date.day)
+        if now is None:
+            return int(midnight.astimezone().timestamp())
+        return int(midnight.replace(tzinfo=local_now.tzinfo).timestamp())
+
+    rel = re.fullmatch(r"(\d+)\s*([dhm])", raw)
+    if rel:
+        amount = int(rel.group(1))
+        unit = rel.group(2)
+        try:
+            if unit == "d":
+                delta = dt.timedelta(days=amount)
+            elif unit == "h":
+                delta = dt.timedelta(hours=amount)
+            else:
+                delta = dt.timedelta(minutes=amount)
+            target = local_now - delta
+            return int(target.timestamp())
+        except (OverflowError, OSError, ValueError) as exc:
+            raise MailReadError(f"--since duration out of supported date range: {spec!r}") from exc
+
+    iso_str = _normalize_iso_for_py39(spec)
+    try:
+        parsed = dt.datetime.fromisoformat(iso_str)
+    except ValueError as exc:
+        raise MailReadError(
+            f"Invalid --since value {spec!r}. Use YYYY-MM-DD, ISO datetime, "
+            "'today', 'yesterday', or relative durations like '7d', '24h', '30m'."
+        ) from exc
+
+    try:
+        if parsed.tzinfo is None:
+            if now is None:
+                # Consult OS timezone database for parsed's actual date (DST-accurate)
+                parsed = parsed.astimezone()
+            else:
+                parsed = parsed.replace(tzinfo=local_now.tzinfo)
+        return int(parsed.timestamp())
+    except (OverflowError, OSError, ValueError) as exc:
+        raise MailReadError(f"--since timestamp out of supported range: {spec!r}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Deserializers
+# ---------------------------------------------------------------------------
+
+def _to_int(val: str, default: int = 0) -> int:
+    try:
+        return int(val.strip())
+    except (ValueError, AttributeError):
+        return default
+
+
+def _to_bool(val: str) -> bool:
+    return val.strip() == "1"
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def parse_accounts(raw: str, d: Delimiters) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    accounts: list[dict[str, Any]] = []
+    for row in raw.split(d.rec):
+        if not row:
+            continue
+        parts = row.split(d.field)
+        if len(parts) < 5:
+            raise MailReadError("Unexpected response format while listing accounts.")
+        emails = [e for e in parts[4].split(d.item) if e] if parts[4] else []
+        accounts.append({
+            "name": parts[0],
+            "id": parts[1],
+            "full_name": parts[2],
+            "enabled": _to_bool(parts[3]),
+            "email_addresses": emails,
+        })
+    return accounts
+
+
+def parse_mailboxes(raw: str, d: Delimiters) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    mailboxes: list[dict[str, Any]] = []
+    for row in raw.split(d.rec):
+        if not row:
+            continue
+        parts = row.split(d.field)
+        if len(parts) < 4:
+            raise MailReadError("Unexpected response format while listing mailboxes.")
+        u_raw = _to_int(parts[2], -1)
+        m_raw = _to_int(parts[3], -1)
+        mailboxes.append({
+            "account": parts[0],
+            "path": parts[1],
+            "unread_count": None if u_raw < 0 else u_raw,
+            "message_count": None if m_raw < 0 else m_raw,
+        })
+    return mailboxes
+
+
+def _parse_summary_row(row: str, d: Delimiters) -> dict[str, Any]:
+    parts = row.split(d.field)
+    if len(parts) < 8:
+        raise MailReadError("Unexpected message summary format from Mail.app.")
+    return {
+        "id": _to_int(parts[0]),
+        "subject": parts[1],
+        "sender": parts[2],
+        "date_received": parts[3],
+        "read": _to_bool(parts[4]),
+        "flagged": _to_bool(parts[5]),
+        "account": parts[6],
+        "mailbox": parts[7],
+    }
+
+
+def parse_list_result(raw: str, d: Delimiters) -> dict[str, Any]:
+    if not raw:
+        return {
+            "account": "",
+            "mailbox": "",
+            "total": 0,
+            "mailbox_total": 0,
+            "scanned": 0,
+            "total_exact": True,
+            "has_more": False,
+            "count": 0,
+            "messages": [],
+        }
+    rows = raw.split(d.rec)
+    meta = rows[0].split(d.field)
+    if len(meta) < 7:
+        raise MailReadError("Unexpected response format while listing messages.")
+    acct = meta[0]
+    mb = meta[1]
+    total = _to_int(meta[2])
+    mb_total = _to_int(meta[3])
+    scanned = _to_int(meta[4])
+    total_exact = _to_bool(meta[5])
+    has_more = _to_bool(meta[6])
+
+    messages = [_parse_summary_row(row, d) for row in rows[1:] if row]
+    return {
+        "account": acct,
+        "mailbox": mb,
+        "total": total,
+        "mailbox_total": mb_total,
+        "scanned": scanned,
+        "total_exact": total_exact,
+        "has_more": has_more,
+        "count": len(messages),
+        "messages": messages,
+    }
+
+
+def parse_search_result(raw: str, d: Delimiters, query: str, field: str) -> dict[str, Any]:
+    if not raw:
+        return {
+            "query": query,
+            "field": field,
+            "account": "",
+            "mailbox": "",
+            "total": 0,
+            "mailbox_total": 0,
+            "scanned": 0,
+            "total_exact": True,
+            "has_more": False,
+            "count": 0,
+            "messages": [],
+        }
+    rows = raw.split(d.rec)
+    meta = rows[0].split(d.field)
+    if len(meta) < 7:
+        raise MailReadError("Unexpected response format while searching messages.")
+    acct = meta[0]
+    mb = meta[1]
+    total = _to_int(meta[2])
+    mb_total = _to_int(meta[3])
+    scanned = _to_int(meta[4])
+    total_exact = _to_bool(meta[5])
+    has_more = _to_bool(meta[6])
+
+    messages = [_parse_summary_row(row, d) for row in rows[1:] if row]
+    return {
+        "query": query,
+        "field": field,
+        "account": acct,
+        "mailbox": mb,
+        "total": total,
+        "mailbox_total": mb_total,
+        "scanned": scanned,
+        "total_exact": total_exact,
+        "has_more": has_more,
+        "count": len(messages),
+        "messages": messages,
+    }
+
+
+def _parse_recipients(raw: str, d: Delimiters) -> list[dict[str, str]]:
+    if not raw:
+        return []
+    out: list[dict[str, str]] = []
+    for entry in raw.split(d.item):
+        if not entry:
+            continue
+        parts = entry.split(d.sub)
+        name = parts[0] if len(parts) > 0 else ""
+        address = parts[1] if len(parts) > 1 else ""
+        if name or address:
+            out.append({"name": name, "address": address})
+    return out
+
+
+def _parse_attachments(raw: str, d: Delimiters) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    out: list[dict[str, Any]] = []
+    for entry in raw.split(d.item):
+        if not entry:
+            continue
+        parts = entry.split(d.sub)
+        if len(parts) < 4:
+            continue
+        out.append({
+            "name": parts[0],
+            "mime_type": parts[1],
+            "size": _to_int(parts[2]),
+            "downloaded": _to_bool(parts[3]),
+        })
+    return out
+
+
+def parse_full_message(
+    raw: str,
+    d: Delimiters,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    include_headers: bool = False,
+    include_raw: bool = False,
+) -> dict[str, Any]:
+    parts = raw.split(d.field)
+    if len(parts) < 21:
+        raise MailReadError("Unexpected response format while reading message.")
+
+    body = _normalize_newlines(parts[18])
+    body_length = len(body)
+    truncated = False
+    if max_chars > 0 and body_length > max_chars:
+        body = body[:max_chars]
+        truncated = True
+
+    msg: dict[str, Any] = {
+        "id": _to_int(parts[0]),
+        "message_id": parts[1],
+        "account": parts[2],
+        "mailbox": parts[3],
+        "subject": parts[4],
+        "sender": parts[5],
+        "reply_to": parts[6],
+        "to": _parse_recipients(parts[7], d),
+        "cc": _parse_recipients(parts[8], d),
+        "bcc": _parse_recipients(parts[9], d),
+        "date_sent": parts[10],
+        "date_received": parts[11],
+        "read": _to_bool(parts[12]),
+        "flagged": _to_bool(parts[13]),
+        "replied": _to_bool(parts[14]),
+        "forwarded": _to_bool(parts[15]),
+        "size": _to_int(parts[16]),
+        "attachments": _parse_attachments(parts[17], d),
+        "body": body,
+        "body_length": body_length,
+        "truncated": truncated,
+    }
+    if include_headers:
+        msg["headers"] = _normalize_newlines(parts[19])
+    if include_raw:
+        raw_src = parts[20]
+        raw_length = len(raw_src)
+        raw_truncated = False
+        if max_chars > 0 and raw_length > max_chars:
+            raw_src = raw_src[:max_chars]
+            raw_truncated = True
+        msg["raw_source"] = raw_src
+        msg["raw_length"] = raw_length
+        msg["raw_truncated"] = raw_truncated
+    return msg
+
+
+def parse_selected_result(
+    raw: str,
+    d: Delimiters,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    include_headers: bool = False,
+    include_raw: bool = False,
+) -> dict[str, Any]:
+    if not raw:
+        return {"total_selected": 0, "count": 0, "messages": []}
+    chunks = raw.split(d.rec)
+    total_raw = chunks[0].strip()
+    if not (total_raw.isascii() and total_raw.isdigit()):
+        raise MailReadError("Unexpected response format while reading selection.")
+    total_selected = int(total_raw)
+    messages = [
+        parse_full_message(
+            chunk,
+            d,
+            max_chars=max_chars,
+            include_headers=include_headers,
+            include_raw=include_raw,
+        )
+        for chunk in chunks[1:]
+        if chunk
+    ]
+    return {
+        "total_selected": total_selected,
+        "count": len(messages),
+        "messages": messages,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Human & Agent-friendly text formatters
+# ---------------------------------------------------------------------------
+
+def _one_line(text: str) -> str:
+    return re.sub(r"[\r\n]+", " ", text).strip()
+
+
+def _fmt_size(num_bytes: int) -> str:
+    if num_bytes < 0:
+        return "unknown size"
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
+def _fmt_recipients(rcpts: list[dict[str, str]]) -> str:
+    formatted = []
+    for r in rcpts:
+        name = _one_line(r.get("name", ""))
+        addr = _one_line(r.get("address", ""))
+        if name and addr and name.lower() != addr.lower():
+            formatted.append(f"{name} <{addr}>")
+        else:
+            formatted.append(addr or name)
+    return ", ".join(formatted)
+
+
+def format_accounts_text(accounts: list[dict[str, Any]]) -> str:
+    if not accounts:
+        return "No accounts found."
+    lines = []
+    for a in accounts:
+        status = "enabled" if a["enabled"] else "disabled"
+        addrs = ", ".join(_one_line(e) for e in a["email_addresses"]) if a["email_addresses"] else "no email"
+        lines.append(f"{_one_line(a['name'])} ({addrs}) [{status}]")
+    return "\n".join(lines)
+
+
+def format_mailboxes_text(mailboxes: list[dict[str, Any]]) -> str:
+    if not mailboxes:
+        return "No mailboxes found."
+    lines = []
+    for mb in mailboxes:
+        acct = _one_line(mb["account"])
+        path = _one_line(mb["path"])
+        if mb["unread_count"] is None or mb["message_count"] is None:
+            lines.append(f"{acct} / {path}")
+        else:
+            lines.append(
+                f"{acct} / {path}  "
+                f"({mb['unread_count']} unread, {mb['message_count']} total)"
+            )
+    return "\n".join(lines)
+
+
+def _format_summary_lines(messages: list[dict[str, Any]]) -> list[str]:
+    lines = []
+    for m in messages:
+        date_short = m["date_received"].replace("T", " ")[:16] if m["date_received"] else "unknown-date"
+        flags = []
+        if not m["read"]:
+            flags.append("UNREAD")
+        if m["flagged"]:
+            flags.append("FLAGGED")
+        flag_str = f" [{','.join(flags)}]" if flags else ""
+        loc = f"{_one_line(m['account'])} / {_one_line(m['mailbox'])}" if m["account"] or m["mailbox"] else ""
+        loc_str = f"  ({loc})" if loc else ""
+        subj = _one_line(m["subject"]) or "(no subject)"
+        sender = _one_line(m["sender"]) or "(unknown sender)"
+        lines.append(f"[{m['id']}] {date_short}{flag_str}  From: {sender}  |  {subj}{loc_str}")
+    return lines
+
+
+def format_list_text(result: dict[str, Any]) -> str:
+    acct = _one_line(result["account"])
+    mb = _one_line(result["mailbox"])
+    if result["total_exact"]:
+        scope = f"showing {result['count']} of {result['total']}"
+    else:
+        scope = f"showing {result['count']}+"
+    if not result["total_exact"] and result["scanned"] < result["mailbox_total"]:
+        scope += f", scanned {result['scanned']} of {result['mailbox_total']}"
+    header = f"Mailbox: {acct} / {mb} ({scope})"
+    if not result["messages"]:
+        if result["scanned"] < result["mailbox_total"] and not result["total_exact"]:
+            return f"{header}\nNo messages in scanned slice (pass --scan-limit 0 to scan all)."
+        return f"{header}\nNo messages."
+    return "\n".join([header, *_format_summary_lines(result["messages"])])
+
+
+def format_search_text(result: dict[str, Any]) -> str:
+    acct = _one_line(result["account"])
+    mb = _one_line(result["mailbox"])
+    match_str = f"{result['count']} of {result['total']}" if result["total_exact"] else f"{result['count']}+"
+    scan_note = ""
+    if result["scanned"] < result["mailbox_total"]:
+        scan_note = f", scanned {result['scanned']} of {result['mailbox_total']}"
+    header = (
+        f"Search {result['query']!r} in {acct} / {mb} "
+        f"[field={result['field']}] (showing {match_str} matches{scan_note})"
+    )
+    if not result["messages"]:
+        if result["scanned"] < result["mailbox_total"]:
+            return f"{header}\nNo matching messages in scanned slice (pass --scan-limit 0 to scan all)."
+        return f"{header}\nNo matching messages."
+    return "\n".join([header, *_format_summary_lines(result["messages"])])
+
+
+def format_message_text(msg: dict[str, Any], body_only: bool = False) -> str:
+    if body_only:
+        out = msg["body"]
+        if msg["truncated"]:
+            out += (
+                f"\n\n[truncated at {len(msg['body'])} of {msg['body_length']} chars; "
+                "pass --max-chars 0 for full body]"
+            )
+        return out
+
+    lines = [
+        f"ID:       {msg['id']}",
+    ]
+    if msg["message_id"]:
+        lines.append(f"Msg-ID:   {_one_line(msg['message_id'])}")
+    lines.extend([
+        f"Account:  {_one_line(msg['account'])}",
+        f"Mailbox:  {_one_line(msg['mailbox'])}",
+        f"From:     {_one_line(msg['sender'])}",
+    ])
+    if msg["reply_to"] and msg["reply_to"] != msg["sender"]:
+        lines.append(f"Reply-To: {_one_line(msg['reply_to'])}")
+    if msg["to"]:
+        lines.append(f"To:       {_fmt_recipients(msg['to'])}")
+    if msg["cc"]:
+        lines.append(f"Cc:       {_fmt_recipients(msg['cc'])}")
+    if msg.get("bcc"):
+        lines.append(f"Bcc:      {_fmt_recipients(msg['bcc'])}")
+    if msg["date_received"]:
+        lines.append(f"Received: {_one_line(msg['date_received'])}")
+    if msg["date_sent"] and msg["date_sent"] != msg["date_received"]:
+        lines.append(f"Sent:     {_one_line(msg['date_sent'])}")
+    lines.append(f"Subject:  {_one_line(msg['subject'])}")
+
+    flags = ["read" if msg["read"] else "unread"]
+    if msg["flagged"]:
+        flags.append("flagged")
+    if msg["replied"]:
+        flags.append("replied")
+    if msg["forwarded"]:
+        flags.append("forwarded")
+    lines.append(f"Flags:    {', '.join(flags)}")
+
+    if msg["attachments"]:
+        lines.append("Attachments:")
+        for att in msg["attachments"]:
+            status = "" if att["downloaded"] else ", not downloaded"
+            lines.append(
+                f"  - {_one_line(att['name'])} ({_one_line(att['mime_type'])}, "
+                f"{_fmt_size(att['size'])}{status})"
+            )
+
+    if "headers" in msg and msg["headers"]:
+        lines.extend(["", "--- HEADERS ---", msg["headers"].rstrip()])
+
+    lines.extend(["", "---", msg["body"].rstrip()])
+    if msg["truncated"]:
+        lines.append(
+            f"\n[truncated at {len(msg['body'])} of {msg['body_length']} chars; "
+            "pass --max-chars 0 for full body]"
+        )
+
+    if "raw_source" in msg and msg["raw_source"]:
+        lines.extend(["", "--- RAW SOURCE ---", msg["raw_source"].rstrip()])
+        if msg.get("raw_truncated"):
+            lines.append(
+                f"\n[raw source truncated at {len(msg['raw_source'])} of {msg['raw_length']} chars; "
+                "pass --max-chars 0 for full source]"
+            )
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Command handlers
+# ---------------------------------------------------------------------------
+
+def _clean_opt(val: str | None) -> str:
+    return val.strip() if val else ""
+
+
+def cmd_accounts(args: argparse.Namespace) -> Any:
+    d = Delimiters.generate()
+    allow_launch = "1" if args.launch else "0"
+    raw = run_osascript(SCRIPT_ACCOUNTS, [allow_launch, d.rec, d.field, d.item], args.timeout)
+    accounts = parse_accounts(raw, d)
+    if args.json:
+        return {"count": len(accounts), "accounts": accounts}
+    return format_accounts_text(accounts)
+
+
+def cmd_mailboxes(args: argparse.Namespace) -> Any:
+    d = Delimiters.generate()
+    allow_launch = "1" if args.launch else "0"
+    include_counts = "0" if args.no_counts else "1"
+    raw = run_osascript(
+        SCRIPT_MAILBOXES,
+        [allow_launch, d.rec, d.field, _clean_opt(args.account), include_counts],
+        args.timeout,
+    )
+    mailboxes = parse_mailboxes(raw, d)
+    if args.json:
+        return {"count": len(mailboxes), "mailboxes": mailboxes}
+    return format_mailboxes_text(mailboxes)
+
+
+def cmd_list(args: argparse.Namespace, force_unread: bool = False) -> Any:
+    if args.limit < 0:
+        raise MailReadError("--limit must be >= 0.")
+    if args.offset < 0:
+        raise MailReadError("--offset must be >= 0.")
+    if args.scan_limit < 0:
+        raise MailReadError("--scan-limit must be >= 0.")
+    since_epoch = str(parse_since(args.since)) if args.since else ""
+
+    d = Delimiters.generate()
+    allow_launch = "1" if args.launch else "0"
+    only_unread = "1" if (force_unread or getattr(args, "unread", False)) else "0"
+    only_flagged = "1" if getattr(args, "flagged", False) else "0"
+
+    raw = run_osascript(
+        SCRIPT_LIST,
+        [
+            allow_launch,
+            d.rec,
+            d.field,
+            _clean_opt(args.account),
+            _clean_opt(args.mailbox),
+            only_unread,
+            only_flagged,
+            since_epoch,
+            str(args.limit),
+            str(args.offset),
+            str(args.scan_limit),
+        ],
+        args.timeout,
+    )
+    result = parse_list_result(raw, d)
+    if args.json:
+        return result
+    return format_list_text(result)
+
+
+def cmd_search(args: argparse.Namespace) -> Any:
+    if not args.query:
+        raise MailReadError("Search query cannot be empty.")
+    if args.limit < 0:
+        raise MailReadError("--limit must be >= 0.")
+    scan_limit = args.scan_limit
+    if scan_limit is None:
+        scan_limit = DEFAULT_SCAN_LIMIT if args.field in ("body", "all") else DEFAULT_HEADER_SCAN_LIMIT
+    if scan_limit < 0:
+        raise MailReadError("--scan-limit must be >= 0.")
+    since_epoch = str(parse_since(args.since)) if args.since else ""
+
+    d = Delimiters.generate()
+    allow_launch = "1" if args.launch else "0"
+    raw = run_osascript(
+        SCRIPT_SEARCH,
+        [
+            allow_launch,
+            d.rec,
+            d.field,
+            _clean_opt(args.account),
+            _clean_opt(args.mailbox),
+            args.query,
+            args.field,
+            "1" if args.unread else "0",
+            "1" if args.flagged else "0",
+            since_epoch,
+            str(args.limit),
+            str(scan_limit),
+        ],
+        args.timeout,
+    )
+    result = parse_search_result(raw, d, args.query, args.field)
+    if args.json:
+        return result
+    return format_search_text(result)
+
+
+def cmd_read(args: argparse.Namespace) -> Any:
+    if args.max_chars < 0:
+        raise MailReadError("--max-chars must be >= 0 (use 0 for unlimited).")
+
+    target = args.id.strip()
+    is_numeric = target.isascii() and target.isdigit()
+    if is_numeric:
+        if int(target) > MAX_SAFE_APPLESCRIPT_INT:
+            raise MailReadError(f"Numeric message ID out of supported range: {target}")
+    else:
+        target = target.strip("<>")
+        if not target:
+            raise MailReadError("Message ID cannot be empty.")
+
+    d = Delimiters.generate()
+    allow_launch = "1" if args.launch else "0"
+    raw = run_osascript(
+        SCRIPT_READ,
+        [
+            allow_launch,
+            d.field,
+            d.item,
+            d.sub,
+            target,
+            "1" if is_numeric else "0",
+            _clean_opt(args.account),
+            _clean_opt(args.mailbox),
+            "1" if args.headers else "0",
+            "1" if args.raw else "0",
+        ],
+        args.timeout,
+    )
+    msg = parse_full_message(
+        raw,
+        d,
+        max_chars=args.max_chars,
+        include_headers=args.headers,
+        include_raw=args.raw,
+    )
+    if args.json:
+        return msg
+    return format_message_text(msg, body_only=args.body_only)
+
+
+def cmd_selected(args: argparse.Namespace) -> Any:
+    if args.limit < 0:
+        raise MailReadError("--limit must be >= 0.")
+    if args.max_chars < 0:
+        raise MailReadError("--max-chars must be >= 0 (use 0 for unlimited).")
+
+    d = Delimiters.generate()
+    allow_launch = "1" if args.launch else "0"
+    raw = run_osascript(
+        SCRIPT_SELECTED,
+        [
+            allow_launch,
+            d.rec,
+            d.field,
+            d.item,
+            d.sub,
+            str(args.limit),
+            "1" if args.headers else "0",
+            "1" if args.raw else "0",
+        ],
+        args.timeout,
+    )
+    parsed = parse_selected_result(
+        raw,
+        d,
+        max_chars=args.max_chars,
+        include_headers=args.headers,
+        include_raw=args.raw,
+    )
+    if args.json:
+        return parsed
+    messages = parsed["messages"]
+    if not messages:
+        if parsed["total_selected"] > 0:
+            return f"Showing 0 of {parsed['total_selected']} selected messages in Mail.app."
+        return "No messages currently selected in Mail.app."
+    rendered = "\n\n========================================\n\n".join(
+        format_message_text(m, body_only=args.body_only) for m in messages
+    )
+    if parsed["total_selected"] > len(messages):
+        rendered += (
+            f"\n\n[showing {len(messages)} of {parsed['total_selected']} selected messages; "
+            "pass --limit N to read more]"
+        )
+    return rendered
+
+
+# ---------------------------------------------------------------------------
+# Argument parser & entrypoint
+# ---------------------------------------------------------------------------
+
+class JsonAwareArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that emits JSON errors when --json was requested."""
+
+    _json_mode: bool = False
+
+    def error(self, message: str) -> NoReturn:
+        if self._json_mode:
+            print(json.dumps({"error": message}), file=sys.stderr)
+            self.exit(2)
+        super().error(message)
+
+
+def _make_common_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit structured JSON output.",
+    )
+    common.add_argument(
+        "--timeout",
+        type=float,
+        default=argparse.SUPPRESS,
+        metavar="SECS",
+        help=f"osascript timeout in seconds (default: {int(DEFAULT_TIMEOUT)}).",
+    )
+    common.add_argument(
+        "--launch",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Allow launching Mail.app if it is not currently running.",
+    )
+    return common
+
+
+def build_parser(json_mode: bool = False) -> JsonAwareArgumentParser:
+    common = _make_common_parser()
+    parser = JsonAwareArgumentParser(
+        prog="mailread",
+        description="Read-only CLI for macOS Mail.app via osascript (built for AI agents).",
+        epilog=(
+            "Examples:\n"
+            "  mailread accounts --json\n"
+            "  mailread mailboxes --account Work\n"
+            "  mailread unread --limit 10\n"
+            "  mailread list --account Work --mailbox INBOX --since 7d\n"
+            "  mailread search \"interview\" --since 30d\n"
+            "  mailread search -- \"-dash-query\"\n"
+            "  mailread read 12843 --max-chars 8000\n"
+            "  mailread selected --json"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser._json_mode = json_mode
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--json", action="store_true", default=False, help="Emit structured JSON output.")
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        metavar="SECS",
+        help=f"osascript timeout in seconds (default: {int(DEFAULT_TIMEOUT)}).",
+    )
+    parser.add_argument(
+        "--launch",
+        action="store_true",
+        default=False,
+        help="Allow launching Mail.app if it is not currently running.",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True, parser_class=JsonAwareArgumentParser)
+
+    p_acc = sub.add_parser("accounts", parents=[common], help="List configured Mail accounts.")
+    p_acc._json_mode = json_mode
+    p_acc.set_defaults(handler=cmd_accounts)
+
+    p_mb = sub.add_parser("mailboxes", parents=[common], help="List mailboxes (including nested folders).")
+    p_mb._json_mode = json_mode
+    p_mb.add_argument("-a", "--account", help="Filter to a specific account name or email address.")
+    p_mb.add_argument("--no-counts", action="store_true", help="Skip per-mailbox unread/message counts for faster listing.")
+    p_mb.set_defaults(handler=cmd_mailboxes)
+
+    p_list = sub.add_parser("list", parents=[common], help="List messages in a mailbox (default: unified inbox).")
+    p_list._json_mode = json_mode
+    p_list.add_argument("-a", "--account", help="Account name or email address.")
+    p_list.add_argument("-m", "--mailbox", help="Mailbox name/path (e.g. inbox, sent, [Gmail]/All Mail).")
+    p_list.add_argument("--unread", action="store_true", help="Only unread messages.")
+    p_list.add_argument("--flagged", action="store_true", help="Only flagged messages.")
+    p_list.add_argument("--since", help="Only messages received since YYYY-MM-DD, ISO datetime, today, yesterday, 7d, 24h.")
+    p_list.add_argument("-n", "--limit", type=int, default=DEFAULT_LIMIT, help=f"Max messages to return (default: {DEFAULT_LIMIT}).")
+    p_list.add_argument("--offset", type=int, default=0, help="Skip first N messages (default: 0).")
+    p_list.add_argument(
+        "--scan-limit",
+        type=int,
+        default=DEFAULT_FILTER_SCAN_LIMIT,
+        help=f"Max recent messages to scan when filtering (default: {DEFAULT_FILTER_SCAN_LIMIT}, 0=unlimited).",
+    )
+    p_list.set_defaults(handler=cmd_list)
+
+    p_unread = sub.add_parser("unread", parents=[common], help="Shortcut for `list --unread`.")
+    p_unread._json_mode = json_mode
+    p_unread.add_argument("-a", "--account", help="Account name or email address.")
+    p_unread.add_argument("-m", "--mailbox", help="Mailbox name/path (default: inbox).")
+    p_unread.add_argument("--flagged", action="store_true", help="Only flagged unread messages.")
+    p_unread.add_argument("--since", help="Only messages received since YYYY-MM-DD, today, 7d, 24h, etc.")
+    p_unread.add_argument("-n", "--limit", type=int, default=DEFAULT_LIMIT, help=f"Max messages to return (default: {DEFAULT_LIMIT}).")
+    p_unread.add_argument("--offset", type=int, default=0, help="Skip first N messages (default: 0).")
+    p_unread.add_argument(
+        "--scan-limit",
+        type=int,
+        default=DEFAULT_FILTER_SCAN_LIMIT,
+        help=f"Max recent messages to scan for unread messages (default: {DEFAULT_FILTER_SCAN_LIMIT}, 0=unlimited).",
+    )
+    p_unread.set_defaults(handler=lambda a: cmd_list(a, force_unread=True))
+
+    p_search = sub.add_parser("search", parents=[common], help="Search messages in a mailbox (use `--` before leading-dash queries).")
+    p_search._json_mode = json_mode
+    p_search.add_argument("query", help="Case-insensitive substring to search for.")
+    p_search.add_argument("-a", "--account", help="Account name or email address.")
+    p_search.add_argument("-m", "--mailbox", help="Mailbox name/path (default: inbox).")
+    p_search.add_argument(
+        "--field",
+        choices=["header", "subject", "sender", "body", "all"],
+        default="header",
+        help="Fields to match: header=subject+sender (fast, default), subject, sender, body, or all.",
+    )
+    p_search.add_argument("--unread", action="store_true", help="Only unread messages.")
+    p_search.add_argument("--flagged", action="store_true", help="Only flagged messages.")
+    p_search.add_argument("--since", help="Only messages received since YYYY-MM-DD, today, 7d, 24h, etc.")
+    p_search.add_argument("-n", "--limit", type=int, default=DEFAULT_LIMIT, help=f"Max matches to return (default: {DEFAULT_LIMIT}).")
+    p_search.add_argument(
+        "--scan-limit",
+        type=int,
+        default=None,
+        help=f"Max recent messages to scan (default: {DEFAULT_HEADER_SCAN_LIMIT} for header, {DEFAULT_SCAN_LIMIT} for body/all, 0=unlimited).",
+    )
+    p_search.set_defaults(handler=cmd_search)
+
+    p_read = sub.add_parser("read", parents=[common], help="Read a full email by Mail ID or RFC Message-ID (use `--` before leading-dash IDs).")
+    p_read._json_mode = json_mode
+    p_read.add_argument("id", help="Numeric Mail message ID (from list/search) or RFC Message-ID.")
+    p_read.add_argument("-a", "--account", help="Optional account hint for faster lookup.")
+    p_read.add_argument("-m", "--mailbox", help="Optional mailbox hint for faster lookup.")
+    p_read.add_argument("--headers", action="store_true", help="Include all raw email headers.")
+    p_read.add_argument("--raw", action="store_true", help="Include raw RFC822 message source (capped by --max-chars).")
+    p_read.add_argument("--body-only", action="store_true", help="Print only the plain-text body (text mode).")
+    p_read.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_MAX_CHARS,
+        help=f"Truncate body/raw source after N chars (default: {DEFAULT_MAX_CHARS}; 0 for unlimited).",
+    )
+    p_read.set_defaults(handler=cmd_read)
+
+    p_sel = sub.add_parser("selected", parents=[common], help="Read the email(s) currently selected in Mail.app.")
+    p_sel._json_mode = json_mode
+    p_sel.add_argument("-n", "--limit", type=int, default=5, help="Max selected messages to read (default: 5).")
+    p_sel.add_argument("--headers", action="store_true", help="Include all raw email headers.")
+    p_sel.add_argument("--raw", action="store_true", help="Include raw RFC822 message source (capped by --max-chars).")
+    p_sel.add_argument("--body-only", action="store_true", help="Print only the plain-text body (text mode).")
+    p_sel.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_MAX_CHARS,
+        help=f"Truncate body/raw source after N chars (default: {DEFAULT_MAX_CHARS}; 0 for unlimited).",
+    )
+    p_sel.set_defaults(handler=cmd_selected)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    json_requested = "--json" in raw_argv
+    parser = build_parser(json_mode=json_requested)
+    args = parser.parse_args(raw_argv)
+    try:
+        validate_timeout(args.timeout)
+        output = args.handler(args)
+    except MailReadError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        else:
+            print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+    try:
+        if args.json:
+            print(json.dumps(output, ensure_ascii=False, indent=2))
+        else:
+            print(output)
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+            os.close(devnull)
+        except OSError:
+            pass
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
