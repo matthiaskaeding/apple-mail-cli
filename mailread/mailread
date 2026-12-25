@@ -4,13 +4,15 @@
 Designed for AI agents and shell workflows: strictly read-only (no send, reply,
 delete, move, or flag/read-state mutation commands exist), locale-independent
 ISO-8601 dates with timezone offsets, 64-bit safe integer serialization, safe
-argv parameter passing, chunked bulk-property scanning, and both compact text
-and JSON output modes.
+argv parameter passing, single-IPC bulk-property scanning (`every message`),
+globally date-sorted unified mailboxes, advisory process locking for concurrent
+calls, and both compact text and JSON output modes.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import math
@@ -19,17 +21,25 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
+import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
-VERSION = "0.2.0"
+
+VERSION = "0.3.0"
 DEFAULT_LIMIT = 20
 DEFAULT_TIMEOUT = 30.0
 DEFAULT_MAX_CHARS = 20000
 DEFAULT_SCAN_LIMIT = 200
-DEFAULT_HEADER_SCAN_LIMIT = 1000
-DEFAULT_FILTER_SCAN_LIMIT = 2000
+DEFAULT_HEADER_SCAN_LIMIT = 0
+DEFAULT_FILTER_SCAN_LIMIT = 0
 MAX_SAFE_APPLESCRIPT_INT = 9007199254740991  # 2^53 - 1 (exact in IEEE-754 real)
 
 
@@ -345,6 +355,266 @@ on serializeSummary(m, fieldSep)
     end tell
 end serializeSummary
 
+on insertTopK(topBuf, maxK, idxVal, dateVal)
+    if maxK ≤ 0 then return
+    set curLen to count of topBuf's idxList
+    if curLen < maxK then
+        set end of topBuf's idxList to idxVal
+        set end of topBuf's dateList to dateVal
+        set j to curLen + 1
+        repeat while j > 1
+            set prevD to item (j - 1) of topBuf's dateList
+            set curD to item j of topBuf's dateList
+            set shouldSwap to false
+            if curD is not missing value then
+                if prevD is missing value then
+                    set shouldSwap to true
+                else if curD > prevD then
+                    set shouldSwap to true
+                end if
+            end if
+            if shouldSwap then
+                set item (j - 1) of topBuf's dateList to curD
+                set item j of topBuf's dateList to prevD
+                set tmpI to item (j - 1) of topBuf's idxList
+                set item (j - 1) of topBuf's idxList to item j of topBuf's idxList
+                set item j of topBuf's idxList to tmpI
+                set j to j - 1
+            else
+                exit repeat
+            end if
+        end repeat
+    else
+        if dateVal is missing value then return
+        set minD to item curLen of topBuf's dateList
+        if minD is not missing value and dateVal ≤ minD then return
+        set item curLen of topBuf's idxList to idxVal
+        set item curLen of topBuf's dateList to dateVal
+        set j to curLen
+        repeat while j > 1
+            set prevD to item (j - 1) of topBuf's dateList
+            set curD to item j of topBuf's dateList
+            set shouldSwap to false
+            if prevD is missing value then
+                set shouldSwap to true
+            else if curD > prevD then
+                set shouldSwap to true
+            end if
+            if shouldSwap then
+                set item (j - 1) of topBuf's dateList to curD
+                set item j of topBuf's dateList to prevD
+                set tmpI to item (j - 1) of topBuf's idxList
+                set item (j - 1) of topBuf's idxList to item j of topBuf's idxList
+                set item j of topBuf's idxList to tmpI
+                set j to j - 1
+            else
+                exit repeat
+            end if
+        end repeat
+    end if
+end insertTopK
+
+on serializeIndexedRows(mb, snapLen, selectedIdxList, isUnified, resolvedAcct, resolvedPath, hasIds, idRef, hasSubjs, subjRef, hasSenders, senderRef, hasDates, dateRef, hasReads, readRef, hasFlags, flagRef, fieldSep)
+    tell application "Mail"
+        set hitCount to count of selectedIdxList
+        if hitCount is 0 then return {}
+
+        script holder
+            property vals : {}
+            property idxCopy : {}
+            property outIds : {}
+            property outSubjs : {}
+            property outSenders : {}
+            property outDates : {}
+            property outReads : {}
+            property outFlags : {}
+            property outMbs : {}
+            property outRows : {}
+        end script
+        set holder's idxCopy to selectedIdxList
+
+        set bulkOk to (snapLen > 0)
+
+        -- 1. IDs
+        if bulkOk then
+            try
+                if hasIds and (count of idRef) is snapLen then
+                    set holder's vals to idRef
+                else
+                    set holder's vals to my asPropList(id of every message of mb, snapLen)
+                end if
+                if (count of holder's vals) ≠ snapLen then
+                    set bulkOk to false
+                else
+                    repeat with h from 1 to hitCount
+                        set k to item h of holder's idxCopy
+                        set end of holder's outIds to my safeIntText(item k of holder's vals)
+                    end repeat
+                end if
+            on error
+                set bulkOk to false
+            end try
+            set holder's vals to {}
+        end if
+
+        -- 2. Subjects
+        if bulkOk then
+            try
+                if hasSubjs and (count of subjRef) is snapLen then
+                    set holder's vals to subjRef
+                else
+                    set holder's vals to my asPropList(subject of every message of mb, snapLen)
+                end if
+                if (count of holder's vals) ≠ snapLen then
+                    set bulkOk to false
+                else
+                    repeat with h from 1 to hitCount
+                        set k to item h of holder's idxCopy
+                        set end of holder's outSubjs to my safeText(item k of holder's vals)
+                    end repeat
+                end if
+            on error
+                set bulkOk to false
+            end try
+            set holder's vals to {}
+        end if
+
+        -- 3. Senders
+        if bulkOk then
+            try
+                if hasSenders and (count of senderRef) is snapLen then
+                    set holder's vals to senderRef
+                else
+                    set holder's vals to my asPropList(sender of every message of mb, snapLen)
+                end if
+                if (count of holder's vals) ≠ snapLen then
+                    set bulkOk to false
+                else
+                    repeat with h from 1 to hitCount
+                        set k to item h of holder's idxCopy
+                        set end of holder's outSenders to my safeText(item k of holder's vals)
+                    end repeat
+                end if
+            on error
+                set bulkOk to false
+            end try
+            set holder's vals to {}
+        end if
+
+        -- 4. Dates
+        if bulkOk then
+            try
+                if hasDates and (count of dateRef) is snapLen then
+                    set holder's vals to dateRef
+                else
+                    set holder's vals to my asPropList(date received of every message of mb, snapLen)
+                end if
+                if (count of holder's vals) ≠ snapLen then
+                    set bulkOk to false
+                else
+                    repeat with h from 1 to hitCount
+                        set k to item h of holder's idxCopy
+                        set end of holder's outDates to my isoDate(item k of holder's vals)
+                    end repeat
+                end if
+            on error
+                set bulkOk to false
+            end try
+            set holder's vals to {}
+        end if
+
+        -- 5. Read status
+        if bulkOk then
+            try
+                if hasReads and (count of readRef) is snapLen then
+                    set holder's vals to readRef
+                else
+                    set holder's vals to my asPropList(read status of every message of mb, snapLen)
+                end if
+                if (count of holder's vals) ≠ snapLen then
+                    set bulkOk to false
+                else
+                    repeat with h from 1 to hitCount
+                        set k to item h of holder's idxCopy
+                        set end of holder's outReads to my boolStr(item k of holder's vals)
+                    end repeat
+                end if
+            on error
+                set bulkOk to false
+            end try
+            set holder's vals to {}
+        end if
+
+        -- 6. Flagged status
+        if bulkOk then
+            try
+                if hasFlags and (count of flagRef) is snapLen then
+                    set holder's vals to flagRef
+                else
+                    set holder's vals to my asPropList(flagged status of every message of mb, snapLen)
+                end if
+                if (count of holder's vals) ≠ snapLen then
+                    set bulkOk to false
+                else
+                    repeat with h from 1 to hitCount
+                        set k to item h of holder's idxCopy
+                        set end of holder's outFlags to my boolStr(item k of holder's vals)
+                    end repeat
+                end if
+            on error
+                set bulkOk to false
+            end try
+            set holder's vals to {}
+        end if
+
+        -- 7. Mailbox (unified aliases only)
+        if bulkOk and isUnified then
+            try
+                set holder's vals to my asPropList(mailbox of every message of mb, snapLen)
+                if (count of holder's vals) ≠ snapLen then
+                    set bulkOk to false
+                else
+                    repeat with h from 1 to hitCount
+                        set k to item h of holder's idxCopy
+                        set end of holder's outMbs to item k of holder's vals
+                    end repeat
+                end if
+            on error
+                set bulkOk to false
+            end try
+            set holder's vals to {}
+        end if
+
+        if bulkOk then
+            repeat with h from 1 to hitCount
+                if isUnified then
+                    set mAcct to ""
+                    set mMbPath to ""
+                    try
+                        set msgMb to item h of holder's outMbs
+                        set mAcct to my accountNameOfMailbox(msgMb)
+                        set mMbPath to my mailboxPath(msgMb)
+                    end try
+                else
+                    set mAcct to resolvedAcct
+                    set mMbPath to resolvedPath
+                end if
+                set end of holder's outRows to my joinList({item h of holder's outIds, item h of holder's outSubjs, item h of holder's outSenders, item h of holder's outDates, item h of holder's outReads, item h of holder's outFlags, mAcct, mMbPath}, fieldSep)
+            end repeat
+            return holder's outRows
+        else
+            -- Concurrent modification fallback: serialize safely one by one
+            repeat with h from 1 to hitCount
+                set msgIdx to item h of holder's idxCopy
+                try
+                    set end of holder's outRows to my serializeSummary(message msgIdx of mb, fieldSep)
+                end try
+            end repeat
+            return holder's outRows
+        end if
+    end tell
+end serializeIndexedRows
+
 on serializeRecipients(rcptList, itemSep, subSep)
     tell application "Mail"
         set outItems to {}
@@ -489,42 +759,45 @@ on run argv
     set recSep to item 2 of argv
     set fieldSep to item 3 of argv
     set itemSep to item 4 of argv
+    set timeoutSecs to (last item of argv) as integer
     my ensureMailReady(allowLaunch)
 
-    tell application "Mail"
-        script accBuf
-            property outRows : {}
-        end script
-        repeat with a in every account
-            set aName to ""
-            set aId to ""
-            set aFullName to ""
-            set aEnabled to "0"
-            set aEmails to ""
-            try
-                set aName to my safeText(name of a)
-            end try
-            try
-                set aId to my safeText(id of a)
-            end try
-            try
-                set aFullName to my safeText(full name of a)
-            end try
-            try
-                set aEnabled to my boolStr(enabled of a)
-            end try
-            try
-                set addrList to my asList(email addresses of a)
-                set cleanAddrs to {}
-                repeat with addr in addrList
-                    set end of cleanAddrs to my safeText(addr)
-                end repeat
-                set aEmails to my joinList(cleanAddrs, itemSep)
-            end try
-            set end of accBuf's outRows to my joinList({aName, aId, aFullName, aEnabled, aEmails}, fieldSep)
-        end repeat
-        return my joinList(accBuf's outRows, recSep)
-    end tell
+    with timeout of timeoutSecs seconds
+        tell application "Mail"
+            script accBuf
+                property outRows : {}
+            end script
+            repeat with a in every account
+                set aName to ""
+                set aId to ""
+                set aFullName to ""
+                set aEnabled to "0"
+                set aEmails to ""
+                try
+                    set aName to my safeText(name of a)
+                end try
+                try
+                    set aId to my safeText(id of a)
+                end try
+                try
+                    set aFullName to my safeText(full name of a)
+                end try
+                try
+                    set aEnabled to my boolStr(enabled of a)
+                end try
+                try
+                    set addrList to my asList(email addresses of a)
+                    set cleanAddrs to {}
+                    repeat with addr in addrList
+                        set end of cleanAddrs to my safeText(addr)
+                    end repeat
+                    set aEmails to my joinList(cleanAddrs, itemSep)
+                end try
+                set end of accBuf's outRows to my joinList({aName, aId, aFullName, aEnabled, aEmails}, fieldSep)
+            end repeat
+            return my joinList(accBuf's outRows, recSep)
+        end tell
+    end timeout
 end run
 '''
 
@@ -574,35 +847,38 @@ on run argv
     set fieldSep to item 3 of argv
     set acctQuery to item 4 of argv
     set includeCounts to item 5 of argv
+    set timeoutSecs to (last item of argv) as integer
     my ensureMailReady(allowLaunch)
 
     set mbCollector's outRows to {}
 
-    tell application "Mail"
-        if acctQuery is not "" then
-            if acctQuery is "On My Mac" then
-                my collectMailboxes(every mailbox, "On My Mac", "", fieldSep, includeCounts)
-            else
-                set a to my resolveAccount(acctQuery)
-                set aName to my safeText(name of a)
-                my collectMailboxes(mailboxes of a, aName, "", fieldSep, includeCounts)
-            end if
-        else
-            repeat with a in every account
-                set aName to my safeText(name of a)
-                try
+    with timeout of timeoutSecs seconds
+        tell application "Mail"
+            if acctQuery is not "" then
+                if acctQuery is "On My Mac" then
+                    my collectMailboxes(every mailbox, "On My Mac", "", fieldSep, includeCounts)
+                else
+                    set a to my resolveAccount(acctQuery)
+                    set aName to my safeText(name of a)
                     my collectMailboxes(mailboxes of a, aName, "", fieldSep, includeCounts)
-                end try
-            end repeat
-            try
-                set localMbs to every mailbox
-                if (count of localMbs) > 0 then
-                    my collectMailboxes(localMbs, "On My Mac", "", fieldSep, includeCounts)
                 end if
-            end try
-        end if
-        return my joinList(mbCollector's outRows, recSep)
-    end tell
+            else
+                repeat with a in every account
+                    set aName to my safeText(name of a)
+                    try
+                        my collectMailboxes(mailboxes of a, aName, "", fieldSep, includeCounts)
+                    end try
+                end repeat
+                try
+                    set localMbs to every mailbox
+                    if (count of localMbs) > 0 then
+                        my collectMailboxes(localMbs, "On My Mac", "", fieldSep, includeCounts)
+                    end if
+                end try
+            end if
+            return my joinList(mbCollector's outRows, recSep)
+        end tell
+    end timeout
 end run
 '''
 
@@ -619,6 +895,7 @@ on run argv
     set limitNum to (item 9 of argv) as integer
     set offsetNum to (item 10 of argv) as integer
     set scanLimit to (item 11 of argv) as integer
+    set timeoutSecs to (last item of argv) as integer
     my ensureMailReady(allowLaunch)
 
     set hasSince to (sinceEpoch is not "")
@@ -627,164 +904,145 @@ on run argv
         set sinceDate to my epochToDate(sinceEpoch)
     end if
 
-    tell application "Mail"
-        set mb to my resolveMailbox(acctQuery, mbPath)
-        set resolvedAcct to my accountNameOfMailbox(mb)
-        set resolvedPath to my mailboxPath(mb)
-        set isUnified to my isUnifiedAlias(acctQuery, mbPath)
-        if isUnified then
-            set resolvedAcct to "Unified"
-        end if
+    with timeout of timeoutSecs seconds
+        tell application "Mail"
+            set mb to my resolveMailbox(acctQuery, mbPath)
+            set resolvedAcct to my accountNameOfMailbox(mb)
+            set resolvedPath to my mailboxPath(mb)
+            set isUnified to my isUnifiedAlias(acctQuery, mbPath)
+            if isUnified then
+                set resolvedAcct to "Unified"
+            end if
 
-        script buf
-            property idList : {}
-            property subjList : {}
-            property senderList : {}
-            property dateList : {}
-            property readList : {}
-            property flagList : {}
-            property mbList : {}
-            property matchIdxList : {}
-            property outRows : {}
-        end script
+            script buf
+                property dateList : {}
+                property readList : {}
+                property flagList : {}
+                property matchIdxList : {}
+                property outRows : {}
+            end script
 
-        set mbTotal to count of messages of mb
-        set reportedTotal to mbTotal
-        set totalExact to "1"
-        set scannedCount to 0
-        set hasMore to "0"
+            script topBuf
+                property idxList : {}
+                property dateList : {}
+            end script
 
-        if onlyUnread is "0" and onlyFlagged is "0" and (not hasSince) then
-            -- Unfiltered fast path: chunked bulk fetch (max 200 per IPC batch) + O(1) indexing
-            set startIdx to offsetNum + 1
-            if mbTotal > 0 and startIdx ≤ mbTotal and limitNum > 0 then
-                set targetEnd to offsetNum + limitNum
-                if targetEnd > mbTotal then set targetEnd to mbTotal
-                set chunkSize to 200
-                set chunkStart to startIdx
+            script candBuf
+                property idxList : {}
+                property dateList : {}
+            end script
 
-                repeat while chunkStart ≤ targetEnd
-                    set chunkEnd to chunkStart + chunkSize - 1
-                    if chunkEnd > targetEnd then set chunkEnd to targetEnd
-                    set expectedLen to chunkEnd - chunkStart + 1
-                    set scannedCount to scannedCount + expectedLen
+            set mbTotal to count of messages of mb
+            set reportedTotal to mbTotal
+            set totalExact to "1"
+            set scannedCount to 0
+            set hasMore to "0"
 
-                    set batchOk to true
-                    try
-                        set buf's idList to my asPropList(id of messages chunkStart thru chunkEnd of mb, expectedLen)
-                        set buf's subjList to my asPropList(subject of messages chunkStart thru chunkEnd of mb, expectedLen)
-                        set buf's senderList to my asPropList(sender of messages chunkStart thru chunkEnd of mb, expectedLen)
-                        set buf's dateList to my asPropList(date received of messages chunkStart thru chunkEnd of mb, expectedLen)
-                        set buf's readList to my asPropList(read status of messages chunkStart thru chunkEnd of mb, expectedLen)
-                        set buf's flagList to my asPropList(flagged status of messages chunkStart thru chunkEnd of mb, expectedLen)
-                        if isUnified then
-                            set buf's mbList to my asPropList(mailbox of messages chunkStart thru chunkEnd of mb, expectedLen)
-                        end if
-                        if (count of buf's idList) ≠ expectedLen or (count of buf's subjList) ≠ expectedLen or (count of buf's senderList) ≠ expectedLen or (count of buf's dateList) ≠ expectedLen or (count of buf's readList) ≠ expectedLen or (count of buf's flagList) ≠ expectedLen then
-                            set batchOk to false
-                        end if
-                        if isUnified and (count of buf's mbList) ≠ expectedLen then
-                            set batchOk to false
-                        end if
-                    on error
-                        set batchOk to false
-                    end try
+            if onlyUnread is "0" and onlyFlagged is "0" and (not hasSince) then
+                -- Unfiltered fast path via single-AppleEvent `every message` fetches
+                set startIdx to offsetNum + 1
+                if mbTotal > 0 and startIdx ≤ mbTotal and limitNum > 0 then
+                    set targetEnd to offsetNum + limitNum
+                    if targetEnd > mbTotal then set targetEnd to mbTotal
 
-                    if batchOk then
-                        repeat with i from 1 to expectedLen
-                            set mId to my safeIntText(item i of buf's idList)
-                            set mSubj to my safeText(item i of buf's subjList)
-                            set mSender to my safeText(item i of buf's senderList)
-                            set mDate to my isoDate(item i of buf's dateList)
-                            set mRead to my boolStr(item i of buf's readList)
-                            set mFlag to my boolStr(item i of buf's flagList)
-                            if isUnified then
-                                set mAcct to ""
-                                set mMbPath to ""
+                    if isUnified then
+                        -- Unified mailboxes concatenate per-account lists without global date sort.
+                        -- Fetch all received dates in one O(N) IPC and pick the top targetEnd newest.
+                        set dateOk to true
+                        try
+                            set buf's dateList to my asPropList(date received of every message of mb, mbTotal)
+                            if (count of buf's dateList) ≠ mbTotal then set dateOk to false
+                        on error
+                            set dateOk to false
+                        end try
+
+                        if dateOk then
+                            set scannedCount to mbTotal
+                            repeat with i from 1 to mbTotal
+                                my insertTopK(topBuf, targetEnd, i, item i of buf's dateList)
+                            end repeat
+                            set topLen to count of topBuf's idxList
+                            repeat with i from startIdx to topLen
+                                set end of buf's matchIdxList to item i of topBuf's idxList
+                            end repeat
+                            set buf's outRows to my serializeIndexedRows(mb, mbTotal, buf's matchIdxList, true, resolvedAcct, resolvedPath, false, {}, false, {}, false, {}, true, buf's dateList, false, {}, false, {}, fieldSep)
+                        else
+                            repeat with idx from startIdx to targetEnd
+                                set scannedCount to scannedCount + 1
                                 try
-                                    set msgMb to item i of buf's mbList
-                                    set mAcct to my accountNameOfMailbox(msgMb)
-                                    set mMbPath to my mailboxPath(msgMb)
+                                    set end of buf's outRows to my serializeSummary(message idx of mb, fieldSep)
                                 end try
-                            else
-                                set mAcct to resolvedAcct
-                                set mMbPath to resolvedPath
-                            end if
-                            set end of buf's outRows to my joinList({mId, mSubj, mSender, mDate, mRead, mFlag, mAcct, mMbPath}, fieldSep)
-                        end repeat
+                            end repeat
+                        end if
                     else
-                        -- Concurrent modification fallback: serialize safely one by one
-                        repeat with idx from chunkStart to chunkEnd
-                            try
-                                set end of buf's outRows to my serializeSummary(message idx of mb, fieldSep)
-                            end try
+                        repeat with idx from startIdx to targetEnd
+                            set end of buf's matchIdxList to idx
                         end repeat
+                        set scannedCount to count of buf's matchIdxList
+                        set buf's outRows to my serializeIndexedRows(mb, mbTotal, buf's matchIdxList, false, resolvedAcct, resolvedPath, false, {}, false, {}, false, {}, false, {}, false, {}, false, {}, fieldSep)
                     end if
-
-                    set chunkStart to chunkEnd + 1
-                end repeat
-            end if
-            if (offsetNum + (count of buf's outRows)) < mbTotal then
-                set hasMore to "1"
-            end if
-        else
-            -- Filtered path: chunked bulk-property scan with chunk-level field reuse
-            set knownUnread to -1
-            if onlyUnread is "1" then
-                try
-                    set knownUnread to unread count of mb
-                end try
-            end if
-
-            if knownUnread is 0 or mbTotal is 0 then
-                set reportedTotal to 0
-                set totalExact to "1"
-                set hasMore to "0"
-            else if limitNum ≤ 0 then
-                -- Preserve known unread count when limit=0; avoid full scan
-                if knownUnread ≥ 0 and onlyFlagged is "0" and (not hasSince) then
-                    set reportedTotal to knownUnread
-                    set totalExact to "1"
-                    if knownUnread > offsetNum then set hasMore to "1"
-                else
-                    set reportedTotal to 0
-                    set totalExact to "0"
+                end if
+                if (offsetNum + (count of buf's outRows)) < mbTotal then
                     set hasMore to "1"
                 end if
             else
-                set scanCap to mbTotal
-                if scanLimit > 0 and scanCap > scanLimit then set scanCap to scanLimit
-                set chunkSize to 100
-                set chunkStart to 1
-                set matchSeen to 0
-                set stoppedEarly to false
-
-                repeat while chunkStart ≤ scanCap and (count of buf's outRows) < limitNum
-                    set chunkEnd to chunkStart + chunkSize - 1
-                    if chunkEnd > scanCap then set chunkEnd to scanCap
-                    set chunkLen to chunkEnd - chunkStart + 1
-
-                    set chunkFilterOk to true
+                -- Filtered path via single-AppleEvent `every message` fetches
+                set knownUnread to -1
+                if onlyUnread is "1" then
                     try
-                        if onlyUnread is "1" then
-                            set buf's readList to my asPropList(read status of messages chunkStart thru chunkEnd of mb, chunkLen)
-                            if (count of buf's readList) ≠ chunkLen then set chunkFilterOk to false
+                        set knownUnread to unread count of mb
+                    end try
+                end if
+
+                if knownUnread is 0 or mbTotal is 0 then
+                    set reportedTotal to 0
+                    set totalExact to "1"
+                    set hasMore to "0"
+                else if limitNum ≤ 0 then
+                    -- Preserve known unread count when limit=0; avoid full scan
+                    if knownUnread ≥ 0 and onlyFlagged is "0" and (not hasSince) then
+                        set reportedTotal to knownUnread
+                        set totalExact to "1"
+                        if knownUnread > offsetNum then set hasMore to "1"
+                    else
+                        set reportedTotal to 0
+                        set totalExact to "0"
+                        set hasMore to "1"
+                    end if
+                else
+                    set needRead to (onlyUnread is "1")
+                    set needFlag to (onlyFlagged is "1")
+                    set needDate to (hasSince or isUnified)
+                    set matchSeen to 0
+                    set stoppedEarly to false
+
+                    set bulkFilterOk to true
+                    set snapLen to mbTotal
+                    try
+                        if needRead then
+                            set buf's readList to my asPropList(read status of every message of mb, mbTotal)
+                            set snapLen to count of buf's readList
+                            if snapLen is 0 then set bulkFilterOk to false
                         end if
-                        if chunkFilterOk and onlyFlagged is "1" then
-                            set buf's flagList to my asPropList(flagged status of messages chunkStart thru chunkEnd of mb, chunkLen)
-                            if (count of buf's flagList) ≠ chunkLen then set chunkFilterOk to false
+                        if bulkFilterOk and needFlag then
+                            set buf's flagList to my asPropList(flagged status of every message of mb, snapLen)
+                            if not needRead then set snapLen to count of buf's flagList
+                            if snapLen is 0 or (count of buf's flagList) ≠ snapLen then set bulkFilterOk to false
                         end if
-                        if chunkFilterOk and hasSince then
-                            set buf's dateList to my asPropList(date received of messages chunkStart thru chunkEnd of mb, chunkLen)
-                            if (count of buf's dateList) ≠ chunkLen then set chunkFilterOk to false
+                        if bulkFilterOk and needDate then
+                            set buf's dateList to my asPropList(date received of every message of mb, snapLen)
+                            if (not needRead) and (not needFlag) then set snapLen to count of buf's dateList
+                            if snapLen is 0 or (count of buf's dateList) ≠ snapLen then set bulkFilterOk to false
                         end if
                     on error
-                        set chunkFilterOk to false
+                        set bulkFilterOk to false
                     end try
 
-                    if not chunkFilterOk then
-                        -- Concurrent modification fallback for this chunk
-                        repeat with idx from chunkStart to chunkEnd
+                    if not bulkFilterOk then
+                        -- Concurrent modification fallback
+                        set scanCap to mbTotal
+                        if scanLimit > 0 and scanCap > scanLimit then set scanCap to scanLimit
+                        repeat with idx from 1 to scanCap
                             if (count of buf's outRows) ≥ limitNum then
                                 set stoppedEarly to true
                                 exit repeat
@@ -793,10 +1051,10 @@ on run argv
                             try
                                 set m to message idx of mb
                                 set ok to true
-                                if onlyUnread is "1" then
+                                if needRead then
                                     if (read status of m) is not false then set ok to false
                                 end if
-                                if ok and onlyFlagged is "1" then
+                                if ok and needFlag then
                                     if (flagged status of m) is not true then set ok to false
                                 end if
                                 if ok and hasSince then
@@ -810,20 +1068,25 @@ on run argv
                                 end if
                             end try
                         end repeat
-                    else
-                        set buf's matchIdxList to {}
-                        repeat with k from 1 to chunkLen
+                    else if not isUnified then
+                        set scanCap to snapLen
+                        if scanLimit > 0 and scanCap > scanLimit then set scanCap to scanLimit
+                        repeat with i from 1 to scanCap
+                            if (count of buf's matchIdxList) ≥ limitNum then
+                                set stoppedEarly to true
+                                exit repeat
+                            end if
                             set scannedCount to scannedCount + 1
                             set ok to true
-                            if onlyUnread is "1" then
-                                if (item k of buf's readList) is not false then set ok to false
+                            if needRead then
+                                if (item i of buf's readList) is not false then set ok to false
                             end if
-                            if ok and onlyFlagged is "1" then
-                                if (item k of buf's flagList) is not true then set ok to false
+                            if ok and needFlag then
+                                if (item i of buf's flagList) is not true then set ok to false
                             end if
                             if ok and hasSince then
                                 try
-                                    if (item k of buf's dateList) < sinceDate then set ok to false
+                                    if (item i of buf's dateList) < sinceDate then set ok to false
                                 on error
                                     set ok to false
                                 end try
@@ -831,119 +1094,109 @@ on run argv
                             if ok then
                                 set matchSeen to matchSeen + 1
                                 if matchSeen > offsetNum then
-                                    set end of buf's matchIdxList to k
-                                    if ((count of buf's outRows) + (count of buf's matchIdxList)) ≥ limitNum then
-                                        set stoppedEarly to true
-                                        exit repeat
-                                    end if
+                                    set end of buf's matchIdxList to i
+                                end if
+                                if knownUnread > 0 and (not needFlag) and (not hasSince) and matchSeen ≥ knownUnread then
+                                    exit repeat
                                 end if
                             end if
                         end repeat
-
-                        set hitCount to count of buf's matchIdxList
-                        if hitCount > 0 then
-                            if hitCount ≥ 3 then
-                                -- Bulk-fetch remaining fields once for the chunk (saves ~8 AppleEvents/match)
-                                set chunkFetchOk to true
-                                try
-                                    set buf's idList to my asPropList(id of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                    set buf's subjList to my asPropList(subject of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                    set buf's senderList to my asPropList(sender of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                    if not hasSince then
-                                        set buf's dateList to my asPropList(date received of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                    end if
-                                    if onlyUnread is "0" then
-                                        set buf's readList to my asPropList(read status of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                    end if
-                                    if onlyFlagged is "0" then
-                                        set buf's flagList to my asPropList(flagged status of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                    end if
-                                    if isUnified then
-                                        set buf's mbList to my asPropList(mailbox of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                    end if
-                                    if (count of buf's idList) ≠ chunkLen or (count of buf's subjList) ≠ chunkLen or (count of buf's senderList) ≠ chunkLen or (count of buf's dateList) ≠ chunkLen or (count of buf's readList) ≠ chunkLen or (count of buf's flagList) ≠ chunkLen then
-                                        set chunkFetchOk to false
-                                    end if
-                                    if isUnified and (count of buf's mbList) ≠ chunkLen then
-                                        set chunkFetchOk to false
-                                    end if
-                                on error
-                                    set chunkFetchOk to false
-                                end try
-
-                                if chunkFetchOk then
-                                    repeat with h from 1 to hitCount
-                                        set k to item h of buf's matchIdxList
-                                        set mId to my safeIntText(item k of buf's idList)
-                                        set mSubj to my safeText(item k of buf's subjList)
-                                        set mSender to my safeText(item k of buf's senderList)
-                                        set mDate to my isoDate(item k of buf's dateList)
-                                        set mRead to my boolStr(item k of buf's readList)
-                                        set mFlag to my boolStr(item k of buf's flagList)
-                                        if isUnified then
-                                            set mAcct to ""
-                                            set mMbPath to ""
-                                            try
-                                                set msgMb to item k of buf's mbList
-                                                set mAcct to my accountNameOfMailbox(msgMb)
-                                                set mMbPath to my mailboxPath(msgMb)
-                                            end try
-                                        else
-                                            set mAcct to resolvedAcct
-                                            set mMbPath to resolvedPath
-                                        end if
-                                        set end of buf's outRows to my joinList({mId, mSubj, mSender, mDate, mRead, mFlag, mAcct, mMbPath}, fieldSep)
-                                    end repeat
-                                else
-                                    repeat with h from 1 to hitCount
-                                        set msgIdx to chunkStart + (item h of buf's matchIdxList) - 1
-                                        try
-                                            set end of buf's outRows to my serializeSummary(message msgIdx of mb, fieldSep)
-                                        end try
-                                    end repeat
+                        set buf's outRows to my serializeIndexedRows(mb, snapLen, buf's matchIdxList, false, resolvedAcct, resolvedPath, false, {}, false, {}, false, {}, needDate, buf's dateList, needRead, buf's readList, needFlag, buf's flagList, fieldSep)
+                    else
+                        -- Unified mailbox: sort globally newest-first across all accounts
+                        set targetEnd to offsetNum + limitNum
+                        if scanLimit > 0 and scanLimit < snapLen then
+                            repeat with i from 1 to snapLen
+                                my insertTopK(candBuf, scanLimit, i, item i of buf's dateList)
+                            end repeat
+                            set candLen to count of candBuf's idxList
+                            repeat with c from 1 to candLen
+                                if (count of buf's matchIdxList) ≥ limitNum then
+                                    set stoppedEarly to true
+                                    exit repeat
                                 end if
-                            else
-                                -- 1-2 matches in chunk: direct serialize is cheaper than 6 extra bulk IPCs
-                                repeat with h from 1 to hitCount
-                                    set msgIdx to chunkStart + (item h of buf's matchIdxList) - 1
+                                set idx to item c of candBuf's idxList
+                                set scannedCount to scannedCount + 1
+                                set ok to true
+                                if needRead then
+                                    if (item idx of buf's readList) is not false then set ok to false
+                                end if
+                                if ok and needFlag then
+                                    if (item idx of buf's flagList) is not true then set ok to false
+                                end if
+                                if ok and hasSince then
                                     try
-                                        set end of buf's outRows to my serializeSummary(message msgIdx of mb, fieldSep)
+                                        if (item idx of buf's dateList) < sinceDate then set ok to false
+                                    on error
+                                        set ok to false
                                     end try
+                                end if
+                                if ok then
+                                    set matchSeen to matchSeen + 1
+                                    if matchSeen > offsetNum then
+                                        set end of buf's matchIdxList to idx
+                                    end if
+                                end if
+                            end repeat
+                        else
+                            repeat with i from 1 to snapLen
+                                set scannedCount to scannedCount + 1
+                                set ok to true
+                                if needRead then
+                                    if (item i of buf's readList) is not false then set ok to false
+                                end if
+                                if ok and needFlag then
+                                    if (item i of buf's flagList) is not true then set ok to false
+                                end if
+                                if ok and hasSince then
+                                    try
+                                        if (item i of buf's dateList) < sinceDate then set ok to false
+                                    on error
+                                        set ok to false
+                                    end try
+                                end if
+                                if ok then
+                                    set matchSeen to matchSeen + 1
+                                    my insertTopK(topBuf, targetEnd, i, item i of buf's dateList)
+                                end if
+                            end repeat
+                            set topLen to count of topBuf's idxList
+                            if offsetNum < topLen then
+                                repeat with i from (offsetNum + 1) to topLen
+                                    set end of buf's matchIdxList to item i of topBuf's idxList
                                 end repeat
                             end if
                         end if
+                        set buf's outRows to my serializeIndexedRows(mb, snapLen, buf's matchIdxList, true, resolvedAcct, resolvedPath, false, {}, false, {}, false, {}, true, buf's dateList, needRead, buf's readList, needFlag, buf's flagList, fieldSep)
                     end if
 
-                    if knownUnread > 0 and onlyFlagged is "0" and (not hasSince) and matchSeen ≥ knownUnread then
-                        exit repeat
-                    end if
-                    set chunkStart to chunkEnd + 1
-                end repeat
-
-                if knownUnread ≥ 0 and onlyFlagged is "0" and (not hasSince) then
-                    set reportedTotal to knownUnread
-                    set totalExact to "1"
-                    if (offsetNum + (count of buf's outRows)) < knownUnread then
-                        set hasMore to "1"
-                    end if
-                else if (not stoppedEarly) and scannedCount ≥ mbTotal then
-                    set reportedTotal to matchSeen
-                    set totalExact to "1"
-                    set hasMore to "0"
-                else
-                    set reportedTotal to matchSeen
-                    set totalExact to "0"
-                    if scannedCount < mbTotal or stoppedEarly then
-                        set hasMore to "1"
+                    if knownUnread ≥ 0 and onlyFlagged is "0" and (not hasSince) then
+                        set reportedTotal to knownUnread
+                        set totalExact to "1"
+                        if (offsetNum + (count of buf's outRows)) < knownUnread then
+                            set hasMore to "1"
+                        end if
+                    else if (not stoppedEarly) and scannedCount ≥ snapLen then
+                        set reportedTotal to matchSeen
+                        set totalExact to "1"
+                        if (offsetNum + (count of buf's outRows)) < matchSeen then
+                            set hasMore to "1"
+                        end if
+                    else
+                        set reportedTotal to matchSeen
+                        set totalExact to "0"
+                        if scannedCount < mbTotal or stoppedEarly or (offsetNum + (count of buf's outRows)) < matchSeen then
+                            set hasMore to "1"
+                        end if
                     end if
                 end if
             end if
-        end if
 
-        set metaRow to my joinList({resolvedAcct, resolvedPath, my safeIntText(reportedTotal), my safeIntText(mbTotal), my safeIntText(scannedCount), totalExact, hasMore}, fieldSep)
-        set outputRows to {metaRow} & (buf's outRows)
-        return my joinList(outputRows, recSep)
-    end tell
+            set metaRow to my joinList({resolvedAcct, resolvedPath, my safeIntText(reportedTotal), my safeIntText(mbTotal), my safeIntText(scannedCount), totalExact, hasMore}, fieldSep)
+            set outputRows to {metaRow} & (buf's outRows)
+            return my joinList(outputRows, recSep)
+        end tell
+    end timeout
 end run
 '''
 
@@ -961,6 +1214,7 @@ on run argv
     set sinceEpoch to item 10 of argv
     set limitNum to (item 11 of argv) as integer
     set scanLimit to (item 12 of argv) as integer
+    set timeoutSecs to (last item of argv) as integer
     my ensureMailReady(allowLaunch)
 
     set hasSince to (sinceEpoch is not "")
@@ -969,84 +1223,110 @@ on run argv
         set sinceDate to my epochToDate(sinceEpoch)
     end if
 
-    tell application "Mail"
-        set mb to my resolveMailbox(acctQuery, mbPath)
-        set resolvedAcct to my accountNameOfMailbox(mb)
-        set resolvedPath to my mailboxPath(mb)
-        set isUnified to my isUnifiedAlias(acctQuery, mbPath)
-        if isUnified then
-            set resolvedAcct to "Unified"
-        end if
+    with timeout of timeoutSecs seconds
+        tell application "Mail"
+            set mb to my resolveMailbox(acctQuery, mbPath)
+            set resolvedAcct to my accountNameOfMailbox(mb)
+            set resolvedPath to my mailboxPath(mb)
+            set isUnified to my isUnifiedAlias(acctQuery, mbPath)
+            if isUnified then
+                set resolvedAcct to "Unified"
+            end if
 
-        script buf
-            property idList : {}
-            property subjList : {}
-            property senderList : {}
-            property dateList : {}
-            property readList : {}
-            property flagList : {}
-            property mbList : {}
-            property matchIdxList : {}
-            property outRows : {}
-        end script
+            script buf
+                property subjList : {}
+                property senderList : {}
+                property dateList : {}
+                property readList : {}
+                property flagList : {}
+                property matchIdxList : {}
+                property outRows : {}
+            end script
 
-        set totalMatches to 0
-        set scannedCount to 0
-        set mbTotal to count of messages of mb
-        set stoppedEarly to false
+            script topBuf
+                property idxList : {}
+                property dateList : {}
+            end script
 
-        set skipAll to false
-        if mbTotal is 0 or limitNum ≤ 0 then set skipAll to true
-        if (not skipAll) and onlyUnread is "1" then
-            try
-                if (unread count of mb) is 0 then set skipAll to true
-            end try
-        end if
+            script candBuf
+                property idxList : {}
+                property dateList : {}
+            end script
 
-        if not skipAll then
-            set scanCap to mbTotal
-            if scanLimit > 0 and scanCap > scanLimit then set scanCap to scanLimit
+            set totalMatches to 0
+            set scannedCount to 0
+            set mbTotal to count of messages of mb
+            set snapLen to mbTotal
+            set stoppedEarly to false
+            set passedFilterCount to 0
+            set usedUnifiedBodyCandCap to false
 
-            set needSubj to (searchField is "subject" or searchField is "header" or searchField is "all")
-            set needSender to (searchField is "sender" or searchField is "header" or searchField is "all")
-            set needBody to (searchField is "body" or searchField is "all")
-
-            set chunkSize to 100
-            set chunkStart to 1
-
-            repeat while chunkStart ≤ scanCap and (count of buf's outRows) < limitNum
-                set chunkEnd to chunkStart + chunkSize - 1
-                if chunkEnd > scanCap then set chunkEnd to scanCap
-                set chunkLen to chunkEnd - chunkStart + 1
-
-                set chunkOk to true
+            set skipAll to false
+            if mbTotal is 0 or limitNum ≤ 0 then set skipAll to true
+            if (not skipAll) and onlyUnread is "1" then
                 try
-                    if onlyUnread is "1" then
-                        set buf's readList to my asPropList(read status of messages chunkStart thru chunkEnd of mb, chunkLen)
-                        if (count of buf's readList) ≠ chunkLen then set chunkOk to false
+                    if (unread count of mb) is 0 then set skipAll to true
+                end try
+            end if
+
+            if not skipAll then
+                set needRead to (onlyUnread is "1")
+                set needFlag to (onlyFlagged is "1")
+                set needDate to (hasSince or isUnified)
+                set needSubj to (searchField is "subject" or searchField is "header" or searchField is "all")
+                set needSender to (searchField is "sender" or searchField is "header" or searchField is "all")
+                set needBody to (searchField is "body" or searchField is "all")
+
+                set bulkOk to true
+                set gotAnyList to false
+                try
+                    if needRead then
+                        set buf's readList to my asPropList(read status of every message of mb, mbTotal)
+                        set snapLen to count of buf's readList
+                        set gotAnyList to true
+                        if snapLen is 0 then set bulkOk to false
                     end if
-                    if chunkOk and onlyFlagged is "1" then
-                        set buf's flagList to my asPropList(flagged status of messages chunkStart thru chunkEnd of mb, chunkLen)
-                        if (count of buf's flagList) ≠ chunkLen then set chunkOk to false
+                    if bulkOk and needFlag then
+                        set buf's flagList to my asPropList(flagged status of every message of mb, snapLen)
+                        if not gotAnyList then
+                            set snapLen to count of buf's flagList
+                            set gotAnyList to true
+                        end if
+                        if snapLen is 0 or (count of buf's flagList) ≠ snapLen then set bulkOk to false
                     end if
-                    if chunkOk and hasSince then
-                        set buf's dateList to my asPropList(date received of messages chunkStart thru chunkEnd of mb, chunkLen)
-                        if (count of buf's dateList) ≠ chunkLen then set chunkOk to false
+                    if bulkOk and needDate then
+                        set buf's dateList to my asPropList(date received of every message of mb, snapLen)
+                        if not gotAnyList then
+                            set snapLen to count of buf's dateList
+                            set gotAnyList to true
+                        end if
+                        if snapLen is 0 or (count of buf's dateList) ≠ snapLen then set bulkOk to false
                     end if
-                    if chunkOk and needSubj then
-                        set buf's subjList to my asPropList(subject of messages chunkStart thru chunkEnd of mb, chunkLen)
-                        if (count of buf's subjList) ≠ chunkLen then set chunkOk to false
+                    if bulkOk and needSubj then
+                        set buf's subjList to my asPropList(subject of every message of mb, snapLen)
+                        if not gotAnyList then
+                            set snapLen to count of buf's subjList
+                            set gotAnyList to true
+                        end if
+                        if snapLen is 0 or (count of buf's subjList) ≠ snapLen then set bulkOk to false
                     end if
-                    if chunkOk and needSender then
-                        set buf's senderList to my asPropList(sender of messages chunkStart thru chunkEnd of mb, chunkLen)
-                        if (count of buf's senderList) ≠ chunkLen then set chunkOk to false
+                    if bulkOk and needSender then
+                        set buf's senderList to my asPropList(sender of every message of mb, snapLen)
+                        if not gotAnyList then
+                            set snapLen to count of buf's senderList
+                            set gotAnyList to true
+                        end if
+                        if snapLen is 0 or (count of buf's senderList) ≠ snapLen then set bulkOk to false
                     end if
                 on error
-                    set chunkOk to false
+                    set bulkOk to false
                 end try
 
-                if not chunkOk then
-                    repeat with idx from chunkStart to chunkEnd
+                if not bulkOk then
+                    -- Concurrent modification fallback
+                    set scanCap to mbTotal
+                    if scanLimit > 0 and scanCap > scanLimit then set scanCap to scanLimit
+                    repeat with idx from 1 to scanCap
                         if (count of buf's outRows) ≥ limitNum then
                             set stoppedEarly to true
                             exit repeat
@@ -1055,10 +1335,10 @@ on run argv
                         try
                             set m to message idx of mb
                             set passFilter to true
-                            if onlyUnread is "1" then
+                            if needRead then
                                 if (read status of m) is not false then set passFilter to false
                             end if
-                            if passFilter and onlyFlagged is "1" then
+                            if passFilter and needFlag then
                                 if (flagged status of m) is not true then set passFilter to false
                             end if
                             if passFilter and hasSince then
@@ -1082,142 +1362,240 @@ on run argv
                             end if
                         end try
                     end repeat
-                else
-                    set buf's matchIdxList to {}
-                    repeat with k from 1 to chunkLen
-                        if ((count of buf's outRows) + (count of buf's matchIdxList)) ≥ limitNum then
+                else if not isUnified then
+                    set scanCap to snapLen
+                    if scanLimit > 0 and scanCap > scanLimit then set scanCap to scanLimit
+                    repeat with i from 1 to scanCap
+                        if (count of buf's matchIdxList) ≥ limitNum then
                             set stoppedEarly to true
                             exit repeat
                         end if
                         set scannedCount to scannedCount + 1
-
                         set passFilter to true
-                        if onlyUnread is "1" then
-                            if (item k of buf's readList) is not false then set passFilter to false
+                        if needRead then
+                            if (item i of buf's readList) is not false then set passFilter to false
                         end if
-                        if passFilter and onlyFlagged is "1" then
-                            if (item k of buf's flagList) is not true then set passFilter to false
+                        if passFilter and needFlag then
+                            if (item i of buf's flagList) is not true then set passFilter to false
                         end if
                         if passFilter and hasSince then
                             try
-                                if (item k of buf's dateList) < sinceDate then set passFilter to false
+                                if (item i of buf's dateList) < sinceDate then set passFilter to false
                             on error
                                 set passFilter to false
                             end try
                         end if
-
                         if passFilter then
                             set isHit to false
                             if needSubj then
-                                if (my safeText(item k of buf's subjList)) contains queryText then set isHit to true
+                                if (my safeText(item i of buf's subjList)) contains queryText then set isHit to true
                             end if
                             if (not isHit) and needSender then
-                                if (my safeText(item k of buf's senderList)) contains queryText then set isHit to true
+                                if (my safeText(item i of buf's senderList)) contains queryText then set isHit to true
                             end if
                             if (not isHit) and needBody then
-                                set msgIdx to chunkStart + k - 1
                                 try
-                                    if (my safeText(content of message msgIdx of mb)) contains queryText then set isHit to true
+                                    if (my safeText(content of message i of mb)) contains queryText then set isHit to true
                                 end try
                             end if
                             if isHit then
                                 set totalMatches to totalMatches + 1
-                                set end of buf's matchIdxList to k
+                                set end of buf's matchIdxList to i
                             end if
                         end if
                     end repeat
-
-                    set hitCount to count of buf's matchIdxList
-                    if hitCount > 0 then
-                        if hitCount ≥ 3 then
-                            set chunkFetchOk to true
-                            try
-                                set buf's idList to my asPropList(id of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                if not needSubj then
-                                    set buf's subjList to my asPropList(subject of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                end if
-                                if not needSender then
-                                    set buf's senderList to my asPropList(sender of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                end if
-                                if not hasSince then
-                                    set buf's dateList to my asPropList(date received of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                end if
-                                if onlyUnread is "0" then
-                                    set buf's readList to my asPropList(read status of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                end if
-                                if onlyFlagged is "0" then
-                                    set buf's flagList to my asPropList(flagged status of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                end if
-                                if isUnified then
-                                    set buf's mbList to my asPropList(mailbox of messages chunkStart thru chunkEnd of mb, chunkLen)
-                                end if
-                                if (count of buf's idList) ≠ chunkLen or (count of buf's subjList) ≠ chunkLen or (count of buf's senderList) ≠ chunkLen or (count of buf's dateList) ≠ chunkLen or (count of buf's readList) ≠ chunkLen or (count of buf's flagList) ≠ chunkLen then
-                                    set chunkFetchOk to false
-                                end if
-                                if isUnified and (count of buf's mbList) ≠ chunkLen then
-                                    set chunkFetchOk to false
-                                end if
-                            on error
-                                set chunkFetchOk to false
-                            end try
-
-                            if chunkFetchOk then
-                                repeat with h from 1 to hitCount
-                                    set k to item h of buf's matchIdxList
-                                    set mId to my safeIntText(item k of buf's idList)
-                                    set mSubj to my safeText(item k of buf's subjList)
-                                    set mSender to my safeText(item k of buf's senderList)
-                                    set mDate to my isoDate(item k of buf's dateList)
-                                    set mRead to my boolStr(item k of buf's readList)
-                                    set mFlag to my boolStr(item k of buf's flagList)
-                                    if isUnified then
-                                        set mAcct to ""
-                                        set mMbPath to ""
-                                        try
-                                            set msgMb to item k of buf's mbList
-                                            set mAcct to my accountNameOfMailbox(msgMb)
-                                            set mMbPath to my mailboxPath(msgMb)
-                                        end try
-                                    else
-                                        set mAcct to resolvedAcct
-                                        set mMbPath to resolvedPath
-                                    end if
-                                    set end of buf's outRows to my joinList({mId, mSubj, mSender, mDate, mRead, mFlag, mAcct, mMbPath}, fieldSep)
-                                end repeat
-                            else
-                                repeat with h from 1 to hitCount
-                                    set msgIdx to chunkStart + (item h of buf's matchIdxList) - 1
-                                    try
-                                        set end of buf's outRows to my serializeSummary(message msgIdx of mb, fieldSep)
-                                    end try
-                                end repeat
+                    set buf's outRows to my serializeIndexedRows(mb, snapLen, buf's matchIdxList, false, resolvedAcct, resolvedPath, false, {}, needSubj, buf's subjList, needSender, buf's senderList, needDate, buf's dateList, needRead, buf's readList, needFlag, buf's flagList, fieldSep)
+                else if not needBody then
+                    -- Unified mailbox header/subject/sender search: globally newest-first across all accounts
+                    if scanLimit > 0 and scanLimit < snapLen then
+                        repeat with i from 1 to snapLen
+                            my insertTopK(candBuf, scanLimit, i, item i of buf's dateList)
+                        end repeat
+                        set candLen to count of candBuf's idxList
+                        repeat with c from 1 to candLen
+                            if (count of buf's matchIdxList) ≥ limitNum then
+                                set stoppedEarly to true
+                                exit repeat
                             end if
-                        else
-                            repeat with h from 1 to hitCount
-                                set msgIdx to chunkStart + (item h of buf's matchIdxList) - 1
+                            set idx to item c of candBuf's idxList
+                            set scannedCount to scannedCount + 1
+                            set passFilter to true
+                            if needRead then
+                                if (item idx of buf's readList) is not false then set passFilter to false
+                            end if
+                            if passFilter and needFlag then
+                                if (item idx of buf's flagList) is not true then set passFilter to false
+                            end if
+                            if passFilter and hasSince then
                                 try
-                                    set end of buf's outRows to my serializeSummary(message msgIdx of mb, fieldSep)
+                                    if (item idx of buf's dateList) < sinceDate then set passFilter to false
+                                on error
+                                    set passFilter to false
                                 end try
-                            end repeat
-                        end if
+                            end if
+                            if passFilter then
+                                set isHit to false
+                                if needSubj then
+                                    if (my safeText(item idx of buf's subjList)) contains queryText then set isHit to true
+                                end if
+                                if (not isHit) and needSender then
+                                    if (my safeText(item idx of buf's senderList)) contains queryText then set isHit to true
+                                end if
+                                if isHit then
+                                    set totalMatches to totalMatches + 1
+                                    set end of buf's matchIdxList to idx
+                                end if
+                            end if
+                        end repeat
+                    else
+                        repeat with i from 1 to snapLen
+                            set scannedCount to scannedCount + 1
+                            set passFilter to true
+                            if needRead then
+                                if (item i of buf's readList) is not false then set passFilter to false
+                            end if
+                            if passFilter and needFlag then
+                                if (item i of buf's flagList) is not true then set passFilter to false
+                            end if
+                            if passFilter and hasSince then
+                                try
+                                    if (item i of buf's dateList) < sinceDate then set passFilter to false
+                                on error
+                                    set passFilter to false
+                                end try
+                            end if
+                            if passFilter then
+                                set isHit to false
+                                if needSubj then
+                                    if (my safeText(item i of buf's subjList)) contains queryText then set isHit to true
+                                end if
+                                if (not isHit) and needSender then
+                                    if (my safeText(item i of buf's senderList)) contains queryText then set isHit to true
+                                end if
+                                if isHit then
+                                    set totalMatches to totalMatches + 1
+                                    my insertTopK(topBuf, limitNum, i, item i of buf's dateList)
+                                end if
+                            end if
+                        end repeat
+                        set buf's matchIdxList to topBuf's idxList
                     end if
+                    set buf's outRows to my serializeIndexedRows(mb, snapLen, buf's matchIdxList, true, resolvedAcct, resolvedPath, false, {}, needSubj, buf's subjList, needSender, buf's senderList, true, buf's dateList, needRead, buf's readList, needFlag, buf's flagList, fieldSep)
+                else
+                    -- Unified mailbox body/all search: filter cheaply first, then inspect newest candidates
+                    if scanLimit > 0 and scanLimit < snapLen then
+                        set usedUnifiedBodyCandCap to true
+                        repeat with i from 1 to snapLen
+                            set passFilter to true
+                            if needRead then
+                                if (item i of buf's readList) is not false then set passFilter to false
+                            end if
+                            if passFilter and needFlag then
+                                if (item i of buf's flagList) is not true then set passFilter to false
+                            end if
+                            if passFilter and hasSince then
+                                try
+                                    if (item i of buf's dateList) < sinceDate then set passFilter to false
+                                on error
+                                    set passFilter to false
+                                end try
+                            end if
+                            if passFilter then
+                                set passedFilterCount to passedFilterCount + 1
+                                my insertTopK(candBuf, scanLimit, i, item i of buf's dateList)
+                            end if
+                        end repeat
+                        set candLen to count of candBuf's idxList
+                        repeat with c from 1 to candLen
+                            if (count of buf's matchIdxList) ≥ limitNum then
+                                set stoppedEarly to true
+                                exit repeat
+                            end if
+                            set idx to item c of candBuf's idxList
+                            set scannedCount to scannedCount + 1
+                            set isHit to false
+                            if needSubj then
+                                if (my safeText(item idx of buf's subjList)) contains queryText then set isHit to true
+                            end if
+                            if (not isHit) and needSender then
+                                if (my safeText(item idx of buf's senderList)) contains queryText then set isHit to true
+                            end if
+                            if (not isHit) then
+                                try
+                                    if (my safeText(content of message idx of mb)) contains queryText then set isHit to true
+                                end try
+                            end if
+                            if isHit then
+                                set totalMatches to totalMatches + 1
+                                set end of buf's matchIdxList to idx
+                            end if
+                        end repeat
+                    else
+                        repeat with i from 1 to snapLen
+                            set scannedCount to scannedCount + 1
+                            set passFilter to true
+                            if needRead then
+                                if (item i of buf's readList) is not false then set passFilter to false
+                            end if
+                            if passFilter and needFlag then
+                                if (item i of buf's flagList) is not true then set passFilter to false
+                            end if
+                            if passFilter and hasSince then
+                                try
+                                    if (item i of buf's dateList) < sinceDate then set passFilter to false
+                                on error
+                                    set passFilter to false
+                                end try
+                            end if
+                            if passFilter then
+                                set isHit to false
+                                if needSubj then
+                                    if (my safeText(item i of buf's subjList)) contains queryText then set isHit to true
+                                end if
+                                if (not isHit) and needSender then
+                                    if (my safeText(item i of buf's senderList)) contains queryText then set isHit to true
+                                end if
+                                if (not isHit) then
+                                    try
+                                        if (my safeText(content of message i of mb)) contains queryText then set isHit to true
+                                    end try
+                                end if
+                                if isHit then
+                                    set totalMatches to totalMatches + 1
+                                    my insertTopK(topBuf, limitNum, i, item i of buf's dateList)
+                                end if
+                            end if
+                        end repeat
+                        set buf's matchIdxList to topBuf's idxList
+                    end if
+                    set buf's outRows to my serializeIndexedRows(mb, snapLen, buf's matchIdxList, true, resolvedAcct, resolvedPath, false, {}, needSubj, buf's subjList, needSender, buf's senderList, true, buf's dateList, needRead, buf's readList, needFlag, buf's flagList, fieldSep)
                 end if
+            end if
 
-                set chunkStart to chunkEnd + 1
-            end repeat
-        end if
+            set totalExact to "0"
+            set hasMore to "1"
+            set allScanned to false
+            if skipAll then
+                if mbTotal is 0 then
+                    set allScanned to true
+                end if
+            else if (not stoppedEarly) and (scannedCount ≥ snapLen or (usedUnifiedBodyCandCap and passedFilterCount ≤ scanLimit)) then
+                set allScanned to true
+            end if
+            if allScanned then
+                set totalExact to "1"
+                if totalMatches > (count of buf's outRows) then
+                    set hasMore to "1"
+                else
+                    set hasMore to "0"
+                end if
+            end if
 
-        set totalExact to "0"
-        set hasMore to "1"
-        if (not stoppedEarly) and scannedCount ≥ mbTotal then
-            set totalExact to "1"
-            set hasMore to "0"
-        end if
-
-        set metaRow to my joinList({resolvedAcct, resolvedPath, my safeIntText(totalMatches), my safeIntText(mbTotal), my safeIntText(scannedCount), totalExact, hasMore}, fieldSep)
-        set outputRows to {metaRow} & (buf's outRows)
-        return my joinList(outputRows, recSep)
-    end tell
+            set metaRow to my joinList({resolvedAcct, resolvedPath, my safeIntText(totalMatches), my safeIntText(mbTotal), my safeIntText(scannedCount), totalExact, hasMore}, fieldSep)
+            set outputRows to {metaRow} & (buf's outRows)
+            return my joinList(outputRows, recSep)
+        end tell
+    end timeout
 end run
 '''
 
@@ -1270,6 +1648,7 @@ on run argv
     set mbPath to item 8 of argv
     set includeHeaders to item 9 of argv
     set includeRaw to item 10 of argv
+    set timeoutSecs to (last item of argv) as integer
     my ensureMailReady(allowLaunch)
 
     set targetNum to 0
@@ -1283,62 +1662,64 @@ on run argv
     end if
     set bracketedStr to "<" & targetRaw & ">"
 
-    tell application "Mail"
-        set foundMsg to missing value
+    with timeout of timeoutSecs seconds
+        tell application "Mail"
+            set foundMsg to missing value
 
-        if mbPath is not "" then
-            set targetMb to my resolveMailbox(acctQuery, mbPath)
-            set foundMsg to my findInMailbox(targetMb, isNumericId, targetNum, targetRaw, bracketedStr)
-        else if acctQuery is not "" then
-            -- Account hint without mailbox: check account's INBOX first, then all mailboxes in that account
-            if acctQuery is "On My Mac" then
-                set foundMsg to my findInTreeSkipping(every mailbox, isNumericId, targetNum, targetRaw, bracketedStr, {})
-            else
-                set acct to my resolveAccount(acctQuery)
-                set inboxMb to my resolveAccountMailbox(acct, "inbox")
-                set skipList to {}
-                if inboxMb is not missing value then
-                    set foundMsg to my findInMailbox(inboxMb, isNumericId, targetNum, targetRaw, bracketedStr)
-                    try
-                        set end of skipList to (name of inboxMb as text)
-                    end try
-                end if
-                if foundMsg is missing value then
-                    set foundMsg to my findInTreeSkipping(mailboxes of acct, isNumericId, targetNum, targetRaw, bracketedStr, skipList)
-                end if
-            end if
-        else
-            -- Check standard top-level mailboxes first (fast path)
-            repeat with specialMb in {inbox, sent mailbox, drafts mailbox, junk mailbox, trash mailbox}
-                set foundMsg to my findInMailbox(specialMb, isNumericId, targetNum, targetRaw, bracketedStr)
-                if foundMsg is not missing value then exit repeat
-            end repeat
-
-            -- Fallback: walk non-standard account mailboxes without re-scanning standard ones
-            if foundMsg is missing value then
-                set stdNames to {"INBOX", "Posteingang", "Sent", "Sent Messages", "Sent Mail", "Sent Items", "Gesendet", "Drafts", "Entwürfe", "Junk", "Spam", "Spamverdacht", "Trash", "Deleted Messages", "Deleted Items", "Bin", "Papierkorb", "Gelöscht"}
-                repeat with a in every account
-                    try
-                        set foundMsg to my findInTreeSkipping(mailboxes of a, isNumericId, targetNum, targetRaw, bracketedStr, stdNames)
-                        if foundMsg is not missing value then exit repeat
-                    end try
-                end repeat
-            end if
-
-            -- Fallback: local "On My Mac" mailboxes
-            if foundMsg is missing value then
-                try
+            if mbPath is not "" then
+                set targetMb to my resolveMailbox(acctQuery, mbPath)
+                set foundMsg to my findInMailbox(targetMb, isNumericId, targetNum, targetRaw, bracketedStr)
+            else if acctQuery is not "" then
+                -- Account hint without mailbox: check account's INBOX first, then all mailboxes in that account
+                if acctQuery is "On My Mac" then
                     set foundMsg to my findInTreeSkipping(every mailbox, isNumericId, targetNum, targetRaw, bracketedStr, {})
-                end try
+                else
+                    set acct to my resolveAccount(acctQuery)
+                    set inboxMb to my resolveAccountMailbox(acct, "inbox")
+                    set skipList to {}
+                    if inboxMb is not missing value then
+                        set foundMsg to my findInMailbox(inboxMb, isNumericId, targetNum, targetRaw, bracketedStr)
+                        try
+                            set end of skipList to (name of inboxMb as text)
+                        end try
+                    end if
+                    if foundMsg is missing value then
+                        set foundMsg to my findInTreeSkipping(mailboxes of acct, isNumericId, targetNum, targetRaw, bracketedStr, skipList)
+                    end if
+                end if
+            else
+                -- Check standard top-level mailboxes first (fast path)
+                repeat with specialMb in {inbox, sent mailbox, drafts mailbox, junk mailbox, trash mailbox}
+                    set foundMsg to my findInMailbox(specialMb, isNumericId, targetNum, targetRaw, bracketedStr)
+                    if foundMsg is not missing value then exit repeat
+                end repeat
+
+                -- Fallback: walk non-standard account mailboxes without re-scanning standard ones
+                if foundMsg is missing value then
+                    set stdNames to {"INBOX", "Posteingang", "Sent", "Sent Messages", "Sent Mail", "Sent Items", "Gesendet", "Drafts", "Entwürfe", "Junk", "Spam", "Spamverdacht", "Trash", "Deleted Messages", "Deleted Items", "Bin", "Papierkorb", "Gelöscht"}
+                    repeat with a in every account
+                        try
+                            set foundMsg to my findInTreeSkipping(mailboxes of a, isNumericId, targetNum, targetRaw, bracketedStr, stdNames)
+                            if foundMsg is not missing value then exit repeat
+                        end try
+                    end repeat
+                end if
+
+                -- Fallback: local "On My Mac" mailboxes
+                if foundMsg is missing value then
+                    try
+                        set foundMsg to my findInTreeSkipping(every mailbox, isNumericId, targetNum, targetRaw, bracketedStr, {})
+                    end try
+                end if
             end if
-        end if
 
-        if foundMsg is missing value then
-            error "MESSAGE_NOT_FOUND:" & targetRaw number 9004
-        end if
+            if foundMsg is missing value then
+                error "MESSAGE_NOT_FOUND:" & targetRaw number 9004
+            end if
 
-        return my serializeFullMessage(foundMsg, includeHeaders, includeRaw, fieldSep, itemSep, subSep)
-    end tell
+            return my serializeFullMessage(foundMsg, includeHeaders, includeRaw, fieldSep, itemSep, subSep)
+        end tell
+    end timeout
 end run
 '''
 
@@ -1352,29 +1733,32 @@ on run argv
     set limitNum to (item 6 of argv) as integer
     set includeHeaders to item 7 of argv
     set includeRaw to item 8 of argv
+    set timeoutSecs to (last item of argv) as integer
     my ensureMailReady(allowLaunch)
 
-    tell application "Mail"
-        set selMsgs to {}
-        try
-            set selMsgs to my asList(selection)
-        end try
-        set totalSel to count of selMsgs
-        set rows to {}
-        set endIdx to limitNum
-        if endIdx > totalSel then set endIdx to totalSel
-        if endIdx > 0 then
-            repeat with i from 1 to endIdx
-                try
-                    set m to item i of selMsgs
-                    set end of rows to my serializeFullMessage(m, includeHeaders, includeRaw, fieldSep, itemSep, subSep)
-                end try
-            end repeat
-        end if
-        set metaRow to my safeIntText(totalSel)
-        set outputRows to {metaRow} & rows
-        return my joinList(outputRows, recSep)
-    end tell
+    with timeout of timeoutSecs seconds
+        tell application "Mail"
+            set selMsgs to {}
+            try
+                set selMsgs to my asList(selection)
+            end try
+            set totalSel to count of selMsgs
+            set rows to {}
+            set endIdx to limitNum
+            if endIdx > totalSel then set endIdx to totalSel
+            if endIdx > 0 then
+                repeat with i from 1 to endIdx
+                    try
+                        set m to item i of selMsgs
+                        set end of rows to my serializeFullMessage(m, includeHeaders, includeRaw, fieldSep, itemSep, subSep)
+                    end try
+                end repeat
+            end if
+            set metaRow to my safeIntText(totalSel)
+            set outputRows to {metaRow} & rows
+            return my joinList(outputRows, recSep)
+        end tell
+    end timeout
 end run
 '''
 
@@ -1444,27 +1828,95 @@ def translate_osascript_error(stderr: str) -> str:
         return f"Message not found: {m.group(1).strip()}."
     if 'Can\'t get application "Mail"' in text or "-10814" in text:
         return "macOS Mail.app could not be found."
+    if "-1712" in text or "AppleEvent timed out" in text:
+        return (
+            "Timed out waiting for Mail.app (AppleEvent -1712). "
+            "Try a smaller --limit, a specific --account/--mailbox, or a larger --timeout."
+        )
     return f"osascript failed: {text or 'unknown error'}"
+
+
+def _default_lock_path() -> str:
+    return os.path.join(tempfile.gettempdir(), f"mailread-{os.getuid()}.lock")
+
+
+@contextlib.contextmanager
+def _mail_lock(timeout: float, lock_path: str | None = None) -> Iterator[float]:
+    """Serialize Mail.app AppleScript calls across concurrent mailread processes.
+
+    Mail.app processes AppleEvents serially on its main thread; overlapping calls
+    contend and cause cascading timeouts. This advisory flock queues concurrent
+    callers cleanly while respecting the caller's --timeout budget.
+    """
+    if os.environ.get("MAILREAD_NO_LOCK") == "1" or fcntl is None:
+        yield timeout
+        return
+
+    path = lock_path or _default_lock_path()
+    deadline = time.monotonic() + timeout
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        yield timeout
+        return
+
+    locked = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise MailReadError(
+                        f"Timed out after {timeout:g}s waiting for another mailread "
+                        "process to finish talking to Mail.app. Increase --timeout "
+                        "or run fewer concurrent commands."
+                    )
+                time.sleep(min(0.05, remaining))
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise MailReadError(
+                f"Timed out after {timeout:g}s waiting for another mailread "
+                "process to finish talking to Mail.app. Increase --timeout "
+                "or run fewer concurrent commands."
+            )
+        yield remaining
+    finally:
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def run_osascript(script: str, args: list[str], timeout: float) -> str:
     validate_timeout(timeout)
-    cmd = ["/usr/bin/osascript", "-", *args]
-    try:
-        proc = subprocess.run(
-            cmd,
-            input=script.encode("utf-8"),
-            capture_output=True,
-            timeout=timeout,
-            check=False,
-        )
-    except FileNotFoundError as exc:
-        raise MailReadError("/usr/bin/osascript not found (this CLI requires macOS).") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise MailReadError(
-            f"Timed out waiting for Mail.app after {timeout:g}s. "
-            "Try a smaller --limit, a specific --account/--mailbox, or a larger --timeout."
-        ) from exc
+    with _mail_lock(timeout) as remaining:
+        as_timeout = max(1, int(math.floor(remaining)))
+        cmd = ["/usr/bin/osascript", "-", *args, str(as_timeout)]
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=script.encode("utf-8"),
+                capture_output=True,
+                timeout=remaining,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise MailReadError("/usr/bin/osascript not found (this CLI requires macOS).") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise MailReadError(
+                f"Timed out waiting for Mail.app after {timeout:g}s. "
+                "Try a smaller --limit, a specific --account/--mailbox, or a larger --timeout."
+            ) from exc
 
     stderr = proc.stderr.decode("utf-8", errors="replace")
     if proc.returncode != 0:
@@ -2314,7 +2766,7 @@ def build_parser(json_mode: bool = False) -> JsonAwareArgumentParser:
         "--scan-limit",
         type=int,
         default=DEFAULT_FILTER_SCAN_LIMIT,
-        help=f"Max recent messages to scan when filtering (default: {DEFAULT_FILTER_SCAN_LIMIT}, 0=unlimited).",
+        help="Max recent messages to scan when filtering (default: 0=unlimited).",
     )
     p_list.set_defaults(handler=cmd_list)
 
@@ -2330,7 +2782,7 @@ def build_parser(json_mode: bool = False) -> JsonAwareArgumentParser:
         "--scan-limit",
         type=int,
         default=DEFAULT_FILTER_SCAN_LIMIT,
-        help=f"Max recent messages to scan for unread messages (default: {DEFAULT_FILTER_SCAN_LIMIT}, 0=unlimited).",
+        help="Max recent messages to scan for unread messages (default: 0=unlimited).",
     )
     p_unread.set_defaults(handler=lambda a: cmd_list(a, force_unread=True))
 
@@ -2353,7 +2805,7 @@ def build_parser(json_mode: bool = False) -> JsonAwareArgumentParser:
         "--scan-limit",
         type=int,
         default=None,
-        help=f"Max recent messages to scan (default: {DEFAULT_HEADER_SCAN_LIMIT} for header, {DEFAULT_SCAN_LIMIT} for body/all, 0=unlimited).",
+        help=f"Max recent messages to scan (default: 0=unlimited for header/subject/sender, {DEFAULT_SCAN_LIMIT} for body/all).",
     )
     p_search.set_defaults(handler=cmd_search)
 
