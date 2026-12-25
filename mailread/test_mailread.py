@@ -103,6 +103,50 @@ end run
         self.assertRegex(parts[7], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$")
         self.assertRegex(parts[8], r"^0999-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
 
+    def test_applescript_insert_top_k_ordering_and_missing_dates(self):
+        probe = mr.APPLESCRIPT_PREAMBLE + r'''
+on run argv
+    script topBuf
+        property idxList : {}
+        property dateList : {}
+    end script
+    set d1 to my epochToDate("1700000100")
+    set d2 to my epochToDate("1700000500")
+    set d3 to my epochToDate("1700000300")
+    set d4 to my epochToDate("1700000500")
+    set d5 to my epochToDate("1700000900")
+    my insertTopK(topBuf, 3, 1, d1)
+    my insertTopK(topBuf, 3, 2, missing value)
+    my insertTopK(topBuf, 3, 3, d2)
+    my insertTopK(topBuf, 3, 4, d3)
+    my insertTopK(topBuf, 3, 5, d4)
+    my insertTopK(topBuf, 3, 6, d5)
+    my insertTopK(topBuf, 3, 7, missing value)
+    set outParts to {}
+    repeat with idx in topBuf's idxList
+        set end of outParts to (idx as text)
+    end repeat
+    return my joinList(outParts, ",")
+end run
+'''
+        proc = subprocess.run(
+            ["/usr/bin/osascript", "-"],
+            input=probe,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Expect newest 3: idx 6 (900), idx 3 (500, earlier tie), idx 5 (500, later tie)
+        self.assertEqual(proc.stdout.strip(), "6,3,5")
+
+    def test_applescript_no_slow_range_specifier(self):
+        # Regression: `messages A thru B of mb` is O(K*M) in Apple Mail and times out on large mailboxes.
+        for name, source in mr.ALL_SCRIPTS.items():
+            with self.subTest(script=name):
+                self.assertNotRegex(source, r"\bmessages\s+\w+\s+thru\s+\w+\s+of\b")
+                self.assertIn("with timeout of timeoutSecs seconds", source)
+
 
 class TestDateParsing(unittest.TestCase):
     def test_parse_since_variants(self):
@@ -315,6 +359,7 @@ class TestCLIAndErrors(unittest.TestCase):
     def test_error_translation_preserves_parentheses(self):
         self.assertIn("not running", mr.translate_osascript_error("execution error: MAIL_NOT_RUNNING (9001)"))
         self.assertIn("Automation", mr.translate_osascript_error("Not authorized to send Apple events to Mail. (-1743)"))
+        self.assertIn("Timed out", mr.translate_osascript_error("Mail got an error: AppleEvent timed out. (-1712)"))
         self.assertIn(
             "Mailbox not found: Work (IMAP)/Taxes (2025).",
             mr.translate_osascript_error("execution error: MAILBOX_NOT_FOUND:Work (IMAP)/Taxes (2025) (9003)"),
@@ -323,6 +368,63 @@ class TestCLIAndErrors(unittest.TestCase):
             "Message not found: foo(bar)@example.com.",
             mr.translate_osascript_error("execution error: MESSAGE_NOT_FOUND:foo(bar)@example.com (9004)"),
         )
+
+    def test_default_scan_limits_for_search_and_list(self):
+        fake_d = mr.Delimiters(rec="<R>", field="<F>", item="<I>", sub="<S>")
+        fake_meta = "<F>".join(["Unified", "INBOX", "0", "0", "0", "1", "0"])
+
+        for argv, expected_scan_limit in (
+            (["search", "invoice", "--json"], "0"),
+            (["search", "invoice", "--field", "subject", "--json"], "0"),
+            (["search", "invoice", "--field", "body", "--json"], str(mr.DEFAULT_SCAN_LIMIT)),
+            (["search", "invoice", "--field", "all", "--json"], str(mr.DEFAULT_SCAN_LIMIT)),
+            (["search", "invoice", "--scan-limit", "50", "--json"], "50"),
+        ):
+            with self.subTest(argv=argv):
+                with (
+                    mock.patch.object(mr.Delimiters, "generate", return_value=fake_d),
+                    mock.patch.object(mr, "run_osascript", return_value=fake_meta) as mock_run,
+                    redirect_stdout(io.StringIO()),
+                ):
+                    rc = mr.main(argv)
+                self.assertEqual(rc, 0)
+                passed_args = mock_run.call_args[0][1]
+                self.assertEqual(passed_args[11], expected_scan_limit)
+
+    def test_mail_lock_serializes_and_times_out_when_held(self):
+        if mr.fcntl is None:
+            self.skipTest("fcntl unavailable on this platform")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            lock_path = os.path.join(tmpdir, "test.lock")
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                mr.fcntl.flock(fd, mr.fcntl.LOCK_EX | mr.fcntl.LOCK_NB)
+                with self.assertRaises(mr.MailReadError) as ctx:
+                    with mr._mail_lock(0.15, lock_path=lock_path):
+                        pass
+                self.assertIn("waiting for another mailread process", str(ctx.exception))
+            finally:
+                mr.fcntl.flock(fd, mr.fcntl.LOCK_UN)
+                os.close(fd)
+
+            # Once released, acquiring succeeds immediately with positive remaining budget
+            with mr._mail_lock(5.0, lock_path=lock_path) as remaining:
+                self.assertGreater(remaining, 0.0)
+                self.assertLessEqual(remaining, 5.0)
+
+    def test_run_osascript_appends_timeout_arg(self):
+        fake_proc = mock.Mock(returncode=0, stdout=b"ok\n", stderr=b"")
+        with (
+            mock.patch.object(mr, "_mail_lock") as mock_lock,
+            mock.patch.object(mr.subprocess, "run", return_value=fake_proc) as mock_sub,
+        ):
+            mock_lock.return_value.__enter__.return_value = 12.7
+            mock_lock.return_value.__exit__.return_value = False
+            out = mr.run_osascript("script", ["a", "b"], 15.0)
+        self.assertEqual(out, "ok")
+        cmd = mock_sub.call_args[0][0]
+        self.assertEqual(cmd, ["/usr/bin/osascript", "-", "a", "b", "12"])
+        self.assertAlmostEqual(mock_sub.call_args[1]["timeout"], 12.7)
 
     def test_json_error_on_argparse_failure(self):
         err_buf = io.StringIO()
